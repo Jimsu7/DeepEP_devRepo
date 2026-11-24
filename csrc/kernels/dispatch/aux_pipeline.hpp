@@ -108,7 +108,14 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
                            AscendC::TBuf<AscendC::QuePosition::VECCALC>& local_scratch, WqeScratch& wqe_scratch)
 {
     const uint32_t stride = 0U;
+#ifdef DEEPEP_MESH_AUX_PEER_CAPACITY
+    // Make uses world only to size scratch for the maximum peers per auxiliary worker.
+    constexpr uint32_t representative_world = DEEPEP_MESH_AUX_PEER_CAPACITY * ascend_deepep::scale_pipeline::kWorkers;
+    constexpr auto layout = ascend_deepep::aux_pipeline::Make(representative_world, stride);
+    static_assert(layout.batch != 0U);
+#else
     const auto layout = ascend_deepep::aux_pipeline::Make(t.world, stride);
+#endif
     if (!layout.batch || !plan.weights || (t.output_rows && !plan.output_weights)) {
         aclshmemi_kernel_abort("invalid auxiliary pipeline layout");
         return;
