@@ -67,7 +67,7 @@ def _rank_ports(root, physical):
     levels = rank.get("level_list", [])
     if not levels or any(not level.get("rank_addr_list") for level in levels):
         raise ValueError("rootinfo has no usable endpoint records")
-    ports_by_level = {}
+    endpoints_by_level = {}
     for level in levels:
         if level.get("net_type") not in ("MESH", "CLOS", "TOPO_FILE_DESC"):
             raise ValueError("unsupported rootinfo network type")
@@ -82,10 +82,12 @@ def _rank_ports(root, physical):
             ports = endpoint.get("ports")
             if not isinstance(ports, list) or not ports or not all(isinstance(p, str) and p for p in ports):
                 raise ValueError("rootinfo endpoint has no ports")
-            ports_by_level.setdefault((level["net_type"], level.get("net_layer")), set()).update(ports)
-    if not ports_by_level:
+            kind = level["net_type"]
+            key = (kind, None if kind == "TOPO_FILE_DESC" else level.get("net_layer"))
+            endpoints_by_level.setdefault(key, {}).setdefault(addr.lower(), set()).update(ports)
+    if not endpoints_by_level:
         raise ValueError("rootinfo has no usable NPU endpoint records")
-    return local_id, ports_by_level
+    return local_id, endpoints_by_level
 
 
 def _legacy_fabric(local_id, declarations, topology):
@@ -161,7 +163,34 @@ def _driver_edge(edge, peers):
     raise ValueError("unsupported driver NPU fabric or protocol")
 
 
-def _driver_fabric(local_id, ports_by_level, topology):
+def _active_link_ports(endpoints_by_level, link_ports):
+    """Mirror SHMEM's whole-EID fabric lookup on the current NPU's ports."""
+    fabric_ports = {
+        fabric: set().union(*(ports for (kind, _), ports in link_ports.items() if kind == fabric))
+        for fabric in ("MESH", "CLOS")
+    }
+    all_ports = fabric_ports["MESH"] | fabric_ports["CLOS"]
+    active = {}
+    for key, endpoints in endpoints_by_level.items():
+        descriptor = key[0] == "TOPO_FILE_DESC"
+        declared = all_ports if descriptor else link_ports.get(key, set())
+        for ports in endpoints.values():
+            if not ports <= declared:
+                raise ValueError("rootinfo EID ports disagree with the driver topology")
+            if descriptor:
+                # A port label may be shared by both fabrics. An aggregated EID
+                # can also span two fabrics even when each port label is unique.
+                matches = [fabric for fabric, labels in fabric_ports.items() if ports & labels]
+                if len(matches) != 1:
+                    continue
+                fabric_key = (matches[0], None)
+            else:
+                fabric_key = key
+            active.setdefault(fabric_key, set()).update(ports)
+    return active
+
+
+def _driver_fabric(local_id, endpoints_by_level, topology):
     """Match active EIDs to device links in a complete HCCL v2 driver inventory."""
     peers = {str(peer["local_id"]) for peer in topology.get("peer_list", [])}
     edges = topology.get("edge_list", [])
@@ -180,8 +209,8 @@ def _driver_fabric(local_id, ports_by_level, topology):
     mesh_instances = {peer: set() for peer in peers}
     # Some SHMEM products describe several fabrics in one TOPO_FILE_DESC.
     # Explicit MESH/CLOS declarations, however, belong to their own net_layer.
-    descriptor_ports = set().union(*(p for (kind, _), p in ports_by_level.items() if kind == "TOPO_FILE_DESC"))
     link_ports = {}
+    local_links = []
     active_clos = False
     pcie = device_roce = False
     for edge in edges:
@@ -206,20 +235,19 @@ def _driver_fabric(local_id, ports_by_level, topology):
             ports = edge["local_a_ports" if local_id == a else "local_b_ports"]
             key = (fabric, layer)
             link_ports.setdefault(key, set()).update(ports)
-            if (descriptor_ports | ports_by_level.get(key, set())).intersection(ports):
-                if fabric == "CLOS":
-                    active_clos = True
-                else:
-                    peer = b if a == local_id else a
-                    active_neighbors.add(peer)
-                    if "UB_MEM" in edge["protocols"]:
-                        mesh_memory.add(peer)
+            local_links.append((key, ports, b if a == local_id else a, "UB_MEM" in edge["protocols"]))
 
-    all_ports = set().union(*link_ports.values())
-    for key, ports in ports_by_level.items():
-        declared = all_ports if key[0] == "TOPO_FILE_DESC" else link_ports.get(key, set())
-        if not ports <= declared:
-            raise ValueError("rootinfo EID ports disagree with the driver topology")
+    active = _active_link_ports(endpoints_by_level, link_ports)
+    for key, ports, peer, memory in local_links:
+        fabric = key[0]
+        if not (active.get(key, set()) | active.get((fabric, None), set())).intersection(ports):
+            continue
+        if fabric == "CLOS":
+            active_clos = True
+        else:
+            active_neighbors.add(peer)
+            if memory:
+                mesh_memory.add(peer)
     if not active_clos and any(fabric == "CLOS" for fabric, _ in link_ports):
         raise ValueError("no matching rootinfo EID port for driver CLOS links")
     if not neighbors[local_id] and active_clos:
@@ -245,14 +273,14 @@ def _driver_fabric(local_id, ports_by_level, topology):
 
 
 def _root_fabric(root, topology, physical):
-    local_id, ports = _rank_ports(root, physical)
+    local_id, endpoints = _rank_ports(root, physical)
     if {"version", "peer_count", "peer_list", "edge_count"}.intersection(topology) or any(
         {"position", "link_type", "protocols", "net_layer"}.intersection(e) for e in topology.get("edge_list", [])
     ):
         if root.get("version", "2.0") != "2.0":
             raise ValueError("unsupported rootinfo version for driver topology")
-        return _driver_fabric(local_id, ports, topology)
-    return _legacy_fabric(local_id, {kind for kind, _ in ports}, topology), {}
+        return _driver_fabric(local_id, endpoints, topology)
+    return _legacy_fabric(local_id, {kind for kind, _ in endpoints}, topology), {}
 
 
 def classify_root(root, topology, physical):

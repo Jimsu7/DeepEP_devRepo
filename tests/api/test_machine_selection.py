@@ -420,6 +420,47 @@ def test_ubx_compatibility_requires_an_active_npu_clos_endpoint(monkeypatch, tmp
         _machine.detect_physical(0, write_topology(tmp_path, root, topo))
 
 
+@pytest.mark.parametrize("explicit_fabrics", [False, True])
+def test_overlapping_mesh_and_clos_ports_need_independent_endpoint_evidence(monkeypatch, tmp_path, explicit_fabrics):
+    root, topo = driver_v2_topology("mesh_clos")
+    for edge in topo["edge_list"]:
+        if edge["local_a"] == 9 and edge["local_a_ports"] == ["1/0"]:
+            edge["local_a_ports"] = ["0/2"]  # Already used by a Mesh edge at this device.
+    levels = root["rank_list"][0]["level_list"]
+    level = levels[0]
+    level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["1/0"]]
+    if explicit_fabrics:
+        level["net_type"] = "MESH"
+        levels.append(
+            {
+                "net_layer": 0,
+                "net_type": "CLOS",
+                "rank_addr_list": [
+                    {"addr_type": "EID", "addr": "ab" * 16, "ports": ["0/2"], "plane_id": "plane_clos_0"}
+                ],
+            }
+        )
+    root_path = write_topology(tmp_path, root, topo)
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("a board ID cannot distinguish two endpoints"))
+    if explicit_fabrics:
+        assert _machine.detect_physical(0, root_path)["machine_type"] == "mesh_clos"
+    else:
+        with pytest.raises(ValueError):
+            _machine.detect_physical(0, root_path)
+
+
+def test_one_descriptor_eid_cannot_prove_both_fabrics(monkeypatch, tmp_path):
+    root, topo = driver_v2_topology("mesh_clos")
+    level = root["rank_list"][0]["level_list"][0]
+    # SHMEM classifies the complete port list of each endpoint. This EID cannot
+    # stand in for separate Mesh and Clos endpoints, even with disjoint port names.
+    clos_endpoint = next(endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] == ["1/0"])
+    clos_endpoint["ports"].append("0/2")
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("an ambiguous EID cannot validate a fabric"))
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0, write_topology(tmp_path, root, topo))
+
+
 @pytest.mark.parametrize(
     "fault",
     [
