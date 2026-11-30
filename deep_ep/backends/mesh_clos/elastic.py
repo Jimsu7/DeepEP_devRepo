@@ -763,6 +763,9 @@ class ElasticBuffer:
         with runtime.notify_lock:
             error, signature = None, []
             try:
+                layout_error = getattr(self, "machine_selection", {}).get("mesh_ht_layout_error")
+                if layout_error:
+                    raise ValueError(layout_error)
                 if runtime.notify_failed:
                     raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 for name, value in (

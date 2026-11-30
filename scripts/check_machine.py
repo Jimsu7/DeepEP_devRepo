@@ -99,8 +99,17 @@ def main(argv=None):
                 if args.expect is not None and selection["machine_type"] != args.expect:
                     raise ValueError(f"expected {args.expect}, detected {selection['machine_type']}")
                 record["passed"] = True
+                evidence = []
+                if "board" in selection:
+                    evidence.append(f"board=0x{selection['board']:02x}")
+                if "local_id" in selection:
+                    evidence.append(f"local_id={selection['local_id']}")
+                if "mesh_domain" in selection:
+                    evidence.append("mesh_domain=" + ",".join(selection["mesh_domain"]))
                 print(
-                    f"physical={physical} machine_type={selection['machine_type']} source={selection['source']} OK",
+                    f"physical={physical} machine_type={selection['machine_type']} source={selection['source']}",
+                    *evidence,
+                    "OK",
                     flush=True,
                 )
             except Exception as exc:

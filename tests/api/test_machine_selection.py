@@ -4,9 +4,11 @@ import copy
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from itertools import combinations
 from types import SimpleNamespace
 
 import pytest
@@ -144,7 +146,14 @@ def default_rootinfo(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(
     "board,expected",
-    [(0x03, "mesh_clos"), (0x07, "mesh_clos"), (0x46, "global_clos"), (0x48, "global_clos"), (0x6C, "mesh_pcie")],
+    [
+        (0x03, "mesh_clos"),
+        (0x07, "mesh_clos"),
+        (0x44, "mesh_clos"),
+        (0x46, "global_clos"),
+        (0x48, "global_clos"),
+        (0x6C, "mesh_pcie"),
+    ],
 )
 def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo, board, expected):
     queries = []
@@ -158,11 +167,32 @@ def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo,
     assert queries == [13]
 
 
-@pytest.mark.parametrize("board", [0x44, 0x2D, 0xFF])
+@pytest.mark.parametrize("board", [0x2D, 0x68, 0xFF])
 def test_missing_default_rootinfo_rejects_unsupported_board(monkeypatch, default_rootinfo, board):
     monkeypatch.setattr(_machine, "board_id", lambda _: board)
     with pytest.raises(ValueError, match="no validated rule"):
         _machine.detect_physical(0)
+
+
+def test_ubx_legacy_mesh_clos_rootinfo(monkeypatch, tmp_path):
+    root, topo = topology("mesh_clos")
+    root_path = write_topology(tmp_path, root, topo)
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    assert _machine.detect_physical(0, root_path)["machine_type"] == "mesh_clos"
+
+
+def test_ubx_selects_mesh_family_without_changing_ll_communication(monkeypatch, default_rootinfo):
+    from deep_ep import ElasticBuffer
+
+    monkeypatch.delenv("DEEPEP_LL_BACKEND", raising=False)
+    monkeypatch.setattr(sys.modules[ElasticBuffer.__module__], "require_native", lambda _: None)
+    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    calls = []
+    monkeypatch.setattr(ElasticBuffer.__base__, "__init__", lambda self, group, **opts: calls.append(opts))
+    instance = ElasticBuffer(None)
+    assert instance.machine_type == "mesh_clos" and calls == [{}]
+    assert "DEEPEP_LL_BACKEND" not in os.environ
 
 
 @pytest.mark.parametrize("invalid", [False, True])
@@ -281,13 +311,154 @@ def machine_script():
     return module
 
 
-def write_clos_files(tmp_path):
-    root, topo = topology()
+def write_topology(tmp_path, root, topo):
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo), encoding="utf-8")
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root), encoding="utf-8")
     return root_path
+
+
+def write_clos_files(tmp_path):
+    return write_topology(tmp_path, *topology())
+
+
+def driver_v2_topology(kind):
+    # Physical device 0 maps to local_id 9, which occurs on either side of a link.
+    nodes = [2, 5, 9, 14] if kind == "mesh_pcie" else [2, 5, 9, 14, 16, 18, 22, 29]
+    mesh, clos = kind != "global_clos", kind != "mesh_pcie"
+    edges = []
+    ports = set()
+    if mesh:
+        for a, b in combinations(nodes, 2):
+            a_ports, b_ports = [f"0/{b}"], [f"0/{a}"]
+            edges.append(
+                dict(
+                    position="DEVICE",
+                    link_type="PEER2PEER",
+                    topo_type="1DMESH",
+                    protocols=["UB_CTP", "UB_MEM"],
+                    local_a=a,
+                    local_a_ports=a_ports,
+                    local_b=b,
+                    local_b_ports=b_ports,
+                )
+            )
+            if a == 9 or b == 9:
+                ports.update(a_ports if a == 9 else b_ports)
+    for node in nodes:
+        egress = dict(link_type="PEER2NET", topo_type="CLOS", local_a=node)
+        edges.append(dict(egress, position="DEVICE", protocols=["PCIE"], local_a_ports=["d2h"]))
+        edges.append(dict(egress, position="HOST", protocols=["ROCE"], local_a_ports=["d2h"]))
+        if clos:
+            edges.append(dict(egress, position="DEVICE", protocols=["UB_CTP"], local_a_ports=["1/0"]))
+    if clos:
+        ports.add("1/0")
+    for edge in edges:
+        edge.update(net_layer=0, topo_instance_id=0)
+    topo = {
+        "version": "2.0",
+        "peer_count": len(nodes),
+        "peer_list": [{"local_id": node} for node in nodes],
+        "edge_count": len(edges),
+        "edge_list": edges,
+    }
+    endpoints = [
+        {"ports": [port], "addr_type": "EID", "addr": f"{i:032x}", "plane_id": "plane_0"}
+        for i, port in enumerate(sorted(ports), 1)
+    ]
+    level = {"net_layer": 0, "net_instance_id": "unknown", "net_type": "TOPO_FILE_DESC", "rank_addr_list": endpoints}
+    root = {"version": "2.0", "rank_count": 1, "rank_list": [{"device_id": 0, "local_id": 9, "level_list": [level]}]}
+    return root, topo
+
+
+@pytest.mark.parametrize("kind", ["mesh_pcie", "mesh_clos", "global_clos"])
+def test_driver_v2_topology_selects_without_board_query(monkeypatch, tmp_path, kind):
+    root_path = write_topology(tmp_path, *driver_v2_topology(kind))
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("complete evidence needs no board query"))
+    selection = _machine.detect_physical(0, root_path)
+    assert selection["machine_type"] == kind and selection["source"] == "rootinfo"
+
+
+@pytest.mark.parametrize("fault", ["asymmetric_mesh", "inactive_mesh_port"])
+def test_ubx_with_mesh_and_clos_evidence_needs_no_ht_clique(monkeypatch, tmp_path, fault):
+    root, topo = driver_v2_topology("mesh_clos")
+    if fault == "asymmetric_mesh":
+        # The inventory is complete, but two peers other than this rank have no direct link.
+        topo["edge_list"].pop(0)
+        topo["edge_count"] -= 1
+    else:
+        # This card has an unused mesh link; all advertised active EIDs still map to real ports.
+        level = root["rank_list"][0]["level_list"][0]
+        level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["0/2"]]
+    # Real UBX SHMEM can append an XML-derived host RoCE endpoint alongside the UB descriptors.
+    root["rank_list"][0]["level_list"].append(
+        {
+            "net_layer": 3,
+            "net_type": "CLOS",
+            "rank_addr_list": [{"addr_type": "IPV4", "addr": "192.0.2.3", "ports": ["d2h"]}],
+        }
+    )
+    root_path = write_topology(tmp_path, root, topo)
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    result = _machine.detect_physical(0, root_path)
+    assert result["machine_type"] == "mesh_clos" and result["board"] == 0x44
+    assert result["mesh_ht_layout_error"] and "mesh_domain" not in result
+    for board in (0x03, 0xFF):
+        monkeypatch.setattr(_machine, "board_id", lambda _: board)
+        with pytest.raises(ValueError):
+            _machine.detect_physical(0, root_path)
+
+
+def test_ubx_compatibility_requires_an_active_npu_clos_endpoint(monkeypatch, tmp_path):
+    root, topo = driver_v2_topology("mesh_clos")
+    level = root["rank_list"][0]["level_list"][0]
+    # Host RoCE and PCIe egress edges remain in the driver graph.
+    level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["1/0"]]
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0, write_topology(tmp_path, root, topo))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "count",
+        "one_mesh_link_missing",
+        "pcie_evidence_missing",
+        "device_roce",
+        "no_peer_memory",
+        "unbound_eid",
+        "net_type",
+    ],
+)
+def test_partial_or_conflicting_driver_v2_evidence_never_uses_board(monkeypatch, tmp_path, fault):
+    root, topo = driver_v2_topology("mesh_pcie")
+    if fault == "count":
+        topo["edge_count"] += 1
+    elif fault == "one_mesh_link_missing":
+        topo["edge_list"].pop(0)
+        topo["edge_count"] -= 1
+    elif fault == "pcie_evidence_missing":
+        topo["edge_list"] = [edge for edge in topo["edge_list"] if "PCIE" not in edge["protocols"]]
+        topo["edge_count"] = len(topo["edge_list"])
+    elif fault == "device_roce":
+        for edge in topo["edge_list"]:
+            if edge["position"] == "HOST":
+                edge["position"] = "DEVICE"
+    elif fault == "no_peer_memory":
+        for edge in topo["edge_list"]:
+            if edge["link_type"] == "PEER2PEER":
+                edge["protocols"].remove("UB_MEM")
+    elif fault == "unbound_eid":
+        # Globally valid port string, occurring only on the opposite ends of this card's edges.
+        for endpoint in root["rank_list"][0]["level_list"][0]["rank_addr_list"]:
+            endpoint["ports"] = ["0/9"]
+    else:
+        root["rank_list"][0]["level_list"][0]["net_type"] = "CLOS"
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("contradictory data must not use a board rule"))
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0, write_topology(tmp_path, root, topo))
 
 
 @pytest.mark.parametrize("expected,code", [("global_clos", 0), ("mesh_clos", 1), ("mesh_pcie", 1)])
