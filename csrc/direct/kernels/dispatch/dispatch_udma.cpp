@@ -9,8 +9,13 @@
 #include "kernels/common/v2_handle.h"
 #include "common/launch.h"
 #include "common/types.h"
-#include "kernels/dispatch/udma_dispatch_schedule.h"
+#ifndef DEEPEP_DIRECT_TOKEN_SCHEDULE
+#error "Direct UDMA Dispatch must be compiled with its Buffer's scheduler"
+#elif DEEPEP_DIRECT_TOKEN_SCHEDULE
 #include "kernels/dispatch/udma_token_dispatch_schedule.h"
+#else
+#include "kernels/dispatch/udma_dispatch_schedule.h"
+#endif
 #include "kernels/dispatch/udma_dispatch_metadata.h"
 
 using namespace AscendC;
@@ -121,20 +126,21 @@ __aicore__ inline void V1DispatchUdmaKernelImpl(
     // addresses/top-k initialization before remote writes. Every AIV participates.
     ascend_deepep::udma::Begin(symmetric_buffer, tiling.udma_completion_signal_offset, rank, world_size,
         core_idx, core_num, resource.template GetBufferByByte<uint64_t>(0),
-        tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(core_num) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
+        DEEPEP_DIRECT_TOKEN_SCHEDULE ? ascend_deepep::udma::TokenWorkers(core_num)
+                                     : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
 
     // With spare cores, payload owners skip this helper and immediately start
     // UDMA while the other cores build metadata and copy self channels.
     ascend_deepep::udma::DispatchMetadata(resource, x, dispatch_scales, topk_idx, topk_weights,
         dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, send_head,
         tiling, core_idx, core_num, kDispatchStageBytes, recv_x, recv_x_scales);
-    if (tiling.udma_token_schedule) {
-        ascend_deepep::udma::DispatchTokenRemote(resource, x, dispatch_scales,
-            dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
-    } else {
-        ascend_deepep::udma::DispatchRemote(resource, x, dispatch_scales,
-            dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
-    }
+#if DEEPEP_DIRECT_TOKEN_SCHEDULE
+    ascend_deepep::udma::DispatchTokenRemote(resource, x, dispatch_scales,
+        dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
+#else
+    ascend_deepep::udma::DispatchRemote(resource, x, dispatch_scales,
+        dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
+#endif
 
     const int32_t actual_recv_tokens = rank_prefix_gm.GetValue((world_size - 1) * world_size + rank);
     const int32_t recv_tokens_to_copy = DispatchMin(actual_recv_tokens, num_output_tokens);
@@ -325,23 +331,4 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_dispatch_
         x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
         symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
         channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, tiling, ffts_addr);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void v1_dispatch_udma_plan_kernel_do(
-    uint32_t block_dim, void* stream, uint8_t* x, uint8_t* x_scales, uint8_t* topk_idx, uint8_t* topk_weights,
-    uint8_t* num_tokens_per_rank, uint8_t* is_token_in_rank, uint8_t* num_tokens_per_expert, uint8_t* symmetric_buffer,
-    uint8_t* recv_x, uint8_t* recv_x_scales, uint8_t* recv_topk_idx, uint8_t* recv_topk_weights,
-    uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* recv_channel_prefix_matrix,
-    uint8_t* recv_src_idx, uint8_t* send_head, uint8_t* dispatch_plan, uint8_t* tiling_host, uint64_t ffts_addr)
-{
-    auto* td = reinterpret_cast<ascend_deepep::DispatchTilingData*>(tiling_host);
-    v1_dispatch_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kDispatchUbBytes), stream>>>(
-        x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
-        symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
-        channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, *td, ffts_addr);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT uint64_t v1_token_schedule_abi_3() {
-    return (uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
-           uint64_t(sizeof(ascend_deepep::CombineTilingData));
 }

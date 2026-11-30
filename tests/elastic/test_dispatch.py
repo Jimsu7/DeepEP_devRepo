@@ -664,6 +664,7 @@ def _host_elastic_buffer(monkeypatch):
 
     native = SimpleNamespace(
         notify_check_mapping=lambda _: None,
+        prepare_mesh_ht_dispatch=lambda _: calls.update(["prepare_ht"]),
         notify_layout=notify_layout,
         notify=notify,
         dispatch_layout=lambda *args: layout("dispatch", args),
@@ -676,13 +677,14 @@ def _host_elastic_buffer(monkeypatch):
         ),
         combine_ep8_mte_version=lambda: 2,
     )
+    monkeypatch.setattr(elastic, "require_native", lambda _: native)
     for module in (elastic, event):
-        monkeypatch.setattr(module, "require_native", lambda _: native)
         monkeypatch.setattr(module, "npu_api", lambda: npu)
     buffer = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
     buffer.hidden = 0
     buffer.num_max_tokens_per_rank, buffer.num_topk = 16, 1
     buffer._handle_token = object()
+    buffer._mesh_ht_ready = False
     buffer._runtime = SimpleNamespace(
         ensure_alive=lambda: None,
         notify_failed=False,
@@ -708,8 +710,16 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
     torch = pytest.importorskip("torch")
     import torch.distributed as dist
 
-    monkeypatch.setattr(dist, "all_gather", lambda *a, **kw: pytest.fail("Unexpected HT preflight collective"))
     buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
+
+    def gather(peers, local, group):
+        calls["jit_gather"] += 1
+        with torch.inference_mode(False):
+            for peer in peers:
+                peer.copy_(local)
+
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+    monkeypatch.setattr(dist, "all_gather", gather)
     buffer._runtime.group = object()
     with torch.inference_mode():
         x, indices = tensor((2, 7168), torch.bfloat16), tensor((2, 1), torch.int64)
@@ -720,6 +730,7 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
             value = getattr(handle, name)
             assert not torch.is_inference(value)
             assert handle._routing_versions[name] == (value.data_ptr(), value._version)
+        assert calls["prepare_ht"] == calls["jit_gather"] == 1
         assert calls["cpu"] == 1
         assert calls["sync"] == 0
         assert handle.address_stride == 2 and handle._gather_stride == 1
@@ -728,6 +739,7 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
             buffer.combine(recv, handle, async_with_compute_stream=True)
             buffer.dispatch(x, handle=handle, do_cpu_sync=cpu_sync, async_with_compute_stream=True)
         assert calls["combine"] == calls["dispatch"] == 3
+        assert calls["prepare_ht"] == calls["jit_gather"] == 0
         assert calls["cpu"] == calls["sync"] == calls["notify"] == 0
         assert calls["combine_layout"] == 1 and calls["dispatch_layout"] == 0
         assert calls["event_wait"] and calls["record_stream"]
@@ -737,6 +749,31 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
         with pytest.raises(ValueError, match="Cached routing was modified"):
             buffer.dispatch(x, handle=handle)
         assert calls["combine"] == calls["dispatch"] == 3
+
+
+def test_mesh_ht_compile_failure_is_collective_and_retryable(monkeypatch):
+    import pytest
+    from deep_ep._store import StoreGroup
+
+    torch = pytest.importorskip("torch")
+    buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
+    buffer._runtime.group = StoreGroup.__new__(StoreGroup)
+    fail_peer = True
+
+    def exchange(values, stage):
+        assert stage == "Dispatch preflight"
+        return [values, [int(fail_peer), *values[1:]]]
+
+    monkeypatch.setattr(buffer._runtime.group, "all_gather", exchange)
+    x, indices = tensor((2, 128), torch.bfloat16), tensor((2, 1), torch.int64)
+    with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
+        buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    assert calls["prepare_ht"] == 1
+    assert calls["notify"] == calls["dispatch"] == 0
+    fail_peer = False
+    buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    assert calls["prepare_ht"] == 2
+    assert calls["dispatch"] == 1
 
 
 def test_dispatch_benchmark_flags_and_restore(monkeypatch):
@@ -1081,7 +1118,7 @@ def _gloo_preflight_worker(rank, store_path):
                 recv, _, recv_weights, handle, _ = buffer.dispatch(
                     x, topk_idx=indices, topk_weights=weights, num_experts=2
                 )
-                assert calls["all_gather"] == (4 if debug else 0)
+                assert calls["all_gather"] == (4 if debug else 1)
                 assert calls["sync"] == (2 if debug else 0) and calls["cpu"] == 1
                 calls.clear()
                 buffer.combine(recv, handle, async_with_compute_stream=True)

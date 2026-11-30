@@ -7,10 +7,52 @@
 #include <stdexcept>
 #include <vector>
 #include <array>
+#include <cstring>
+#include <type_traits>
 #include "kernels/dispatch/tiling.hpp"
 #include "kernels/dispatch/launch.hpp"
 #include "kernels/notify/launch.hpp"
+#include "runtime/dispatch_programs.hpp"
 #include "runtime/session.hpp"
+
+namespace {
+deep_ep::dispatch_jit::Programs mesh_dispatch{deep_ep::dispatch_jit::Backend::Mesh};
+constexpr char kMeshDispatchName[] = "dispatch_kernel";
+
+void prepare_mesh_ht_dispatch()
+{
+    static const auto options = [] {
+        deep_jit::ascend::CompilerOptions result;
+        result.extra_bisheng_flags = {
+            "-std=c++17",
+            "--cce-auto-infer-kernel-type=false",
+            "-DCATLASS_ARCH=3510",
+            "-DUSE_SIMT",
+            "-DL2_CACHE_HINT",
+            "-DDEEPEP_LL_RDMA=1",
+            "-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1",
+            "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=" + std::to_string(DEEPEP_JIT_PI_ON_CHIP),
+        };
+        return result;
+    }();
+    mesh_dispatch.prepare(kMeshDispatchName, "#include <kernels/dispatch/dispatch.cpp>\n", options);
+}
+}  // namespace
+
+extern "C" void dispatch_kernel_do(void* stream, uint8_t* workspace, uint8_t* destinations, uint8_t* forward,
+                                   uint8_t* counts, uint8_t* weights, uint8_t* scales, uint8_t* tiling)
+{
+    static_assert(std::is_trivially_copyable_v<ascend_deepep::DispatchTiling>);
+    ascend_deepep::DispatchTiling config;
+    std::memcpy(&config, tiling, sizeof(config));
+    const auto program = mesh_dispatch.get(kMeshDispatchName);
+    deep_jit::ascend::LaunchOptions options;
+    options.stream = static_cast<aclrtStream>(stream);
+    options.num_blocks = 64;
+    options.num_ubuf_bytes = 192 * 1024;
+    options.num_launch_timeout_secs = 0;
+    program.runtime->launch(program.kernel, options, workspace, destinations, forward, counts, weights, scales, config);
+}
 
 namespace py = pybind11;
 namespace deepep {
@@ -49,8 +91,21 @@ uint8_t* pointer(py::handle tensor, const Shape& shape, const char* dtype, int d
 }
 }  // namespace
 
+void initialize_mesh_ht_jit(const std::string& package_root)
+{
+    mesh_dispatch.initialize(package_root);
+}
+
 void bind_dispatch(py::module_& module)
 {
+    module.def(
+        "prepare_mesh_ht_dispatch",
+        [](Session& session) {
+            if (!session.udma() || session.combine_only())
+                throw std::invalid_argument("Mesh HT Dispatch requires a payload UDMA session");
+            prepare_mesh_ht_dispatch();
+        },
+        py::call_guard<py::gil_scoped_release>());
     module.def(
         "dispatch_layout",
         [](int rank, int world, int tokens, int topk, int experts, int rows, bool fp8, bool weights, int hidden) {
@@ -159,6 +214,8 @@ void bind_dispatch(py::module_& module)
         }
         if (!config.peer_table) throw std::invalid_argument("Dispatch requires a prepared peer table");
         py::gil_scoped_release release;
+        // Direct native callers also prepare before entering any device barrier.
+        prepare_mesh_ht_dispatch();
         DevicePhaseTiming timing(measure);
         const Session::DispatchControlLayout controls{t.sync,
                                                       t.inbox,

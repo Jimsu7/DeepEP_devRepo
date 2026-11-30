@@ -29,7 +29,13 @@ PYBIND11_MODULE(_C, module)
         }
         return std::string(info.dli_fname);
     });
-    module.def("init_jit", &deep_ep::init_jit, py::arg("root"));
+    module.def(
+        "init_jit",
+        [](const std::string& root) {
+            deep_ep::init_jit(root);
+            deepep::initialize_mesh_ht_jit(root);
+        },
+        py::arg("root"));
     module.def("runtime_busy", &deepep::Session::busy, py::call_guard<py::gil_scoped_release>());
     module.def(
         "create_mpi_runtime",

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 from ..._native import _unavailable, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
+from ..._store import StoreGroup
 from ..._compat import public_keywords
 from ._elastic_layout import (
     combine_layout,
@@ -44,9 +45,9 @@ _PERSISTENT = (
 )
 
 
-def _collective_check(runtime, error, signature, operation, phase=0):
-    """Validate locally, or exchange fixed-size preflight records in debug mode."""
-    if not runtime.debug_collectives or runtime.group is None:
+def _collective_check(runtime, error, signature, operation, phase=0, *, preparing=False):
+    """Exchange first-use preparation errors and optional debug call signatures."""
+    if runtime.group is None or not (runtime.debug_collectives or preparing):
         if error is not None:
             raise error
         return
@@ -56,15 +57,18 @@ def _collective_check(runtime, error, signature, operation, phase=0):
     width = 14
     if len(signature) > width:
         error = error or ValueError(f"{operation} preflight signature exceeds {width} fields")
-    signature = [] if error is not None else signature
+    signature = signature if runtime.debug_collectives and error is None else []
     values = [int(error is not None), {"Notify": 0, "Dispatch": 1, "Combine": 2}[operation], phase, len(signature)]
     values += [*signature, *([0] * (width - len(signature)))]
-    device = f"npu:{runtime.device}" if str(dist.get_backend(runtime.group)) == "hccl" else "cpu"
-    with torch.inference_mode(False), torch.no_grad():
-        local = torch.tensor(values, dtype=torch.int64, device=device)
-        peers = torch.empty((runtime.world_size, len(values)), dtype=local.dtype, device=local.device)
-    dist.all_gather(list(peers.unbind(0)), local, group=runtime.group)
-    gathered = peers.cpu().tolist()
+    if isinstance(runtime.group, StoreGroup):
+        gathered = runtime.group.all_gather(values, f"{operation} preflight")
+    else:
+        device = f"npu:{runtime.device}" if str(dist.get_backend(runtime.group)) == "hccl" else "cpu"
+        with torch.inference_mode(False), torch.no_grad():
+            local = torch.tensor(values, dtype=torch.int64, device=device)
+            peers = torch.empty((runtime.world_size, len(values)), dtype=local.dtype, device=local.device)
+        dist.all_gather(list(peers.unbind(0)), local, group=runtime.group)
+        gathered = peers.cpu().tolist()
     if any(row[1:3] != gathered[0][1:3] for row in gathered):
         raise ValueError(f"{operation} preflight: ranks disagree on operation or call order")
     failed = [rank for rank, row in enumerate(gathered) if row[0]]
@@ -279,6 +283,7 @@ class ElasticBuffer:
             use_1g_huge_pages=huge_pages,
             debug_collectives=debug_collectives,
         )
+        self._mesh_ht_ready = False
 
     def __del__(self):
         warn_unclosed(self)
@@ -776,6 +781,7 @@ class ElasticBuffer:
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
         with runtime.notify_lock:
+            preparing = not self._mesh_ht_ready
             error, signature = None, []
             try:
                 if runtime.notify_failed:
@@ -889,9 +895,13 @@ class ElasticBuffer:
                     int(topk_weights is not None),
                     int(handle is not None),
                 ]
+                if preparing:
+                    native.prepare_mesh_ht_dispatch(runtime.native)
             except Exception as exc:
                 error = exc
-            _collective_check(runtime, error, signature, "Dispatch")
+            # Confirm the first HT program on every rank before launching Notify.
+            _collective_check(runtime, error, signature, "Dispatch", preparing=preparing)
+            self._mesh_ht_ready = True
 
             if handle is None:
                 _, _, _, handle, _ = self._notify(

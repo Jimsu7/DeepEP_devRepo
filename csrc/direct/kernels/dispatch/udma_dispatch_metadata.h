@@ -130,8 +130,10 @@ __aicore__ inline void DispatchMetadata(
     GM_ADDR rank_prefix, GM_ADDR channel_prefix, GM_ADDR workspace, GM_ADDR send_head, const DispatchTilingData& td,
     uint32_t core, uint32_t cores, uint32_t stage_bytes, GM_ADDR recv_x = nullptr, GM_ADDR recv_scales = nullptr)
 {
-    const uint32_t first =
-        td.udma_token_schedule ? TokenWorkers(cores) : MetadataFirst(td.world_size, td.udma_peers_per_worker, cores, td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
+    const uint32_t first = DEEPEP_DIRECT_TOKEN_SCHEDULE
+                               ? TokenWorkers(cores)
+                               : MetadataFirst(td.world_size, td.udma_peers_per_worker, cores, td.udma_peer_order,
+                                               td.udma_ranks_per_group, td.udma_workers_per_peer);
     if (core < first)
         return;
     const uint32_t worker = core - first;

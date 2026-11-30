@@ -8,6 +8,7 @@
  */
 
 #include "runtime/buffer_runtime.h"
+#include "jit/dispatch.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -25,7 +26,7 @@
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
-extern "C" uint64_t v1_token_schedule_abi_3();
+extern "C" uint64_t v1_direct_dispatch_jit_abi();
 
 namespace ascend_deepep::runtime {
 namespace {
@@ -137,18 +138,19 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
       transport_(transport),
       data_op_engine_type_(ResolveDataOpEngineType(transport)),
       low_latency_mode_(low_latency_mode),
-      use_1g_huge_pages_(use_1g_huge_pages),
-      shmem_(std::make_shared<ShmemInstance>(
-          rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, v1_shared_jetty,
-          v1_token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
-          udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker))
+      use_1g_huge_pages_(use_1g_huge_pages)
 {
-    TORCH_CHECK(v1_token_schedule_abi_3() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
-                                              uint64_t(sizeof(ascend_deepep::CombineTilingData))),
+    direct_jit::require_prepared(transport_ == "udma", v1_token_schedule);
+    const uint64_t expected_abi = (uint64_t(sizeof(DispatchTilingData)) << 32) | uint64_t(sizeof(CombineTilingData));
+    TORCH_CHECK(v1_direct_dispatch_jit_abi() == expected_abi,
                 "Kernel/native tiling ABI mismatch; rebuild and install with scripts/build.sh");
 
     ValidateHugePageMode(use_1g_huge_pages_, num_bytes_, data_op_engine_type_);
     num_device_aiv_ = GetDeviceNumAiv();
+    shmem_ = std::make_shared<ShmemInstance>(
+        rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, v1_shared_jetty,
+        v1_token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
+        udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker);
     try {
         if (use_1g_huge_pages_) {
             // The fixed prefix owns the workspace; the tail owns comm metadata

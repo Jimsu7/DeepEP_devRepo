@@ -10,10 +10,13 @@
 #include <torch/extension.h>
 
 #include "common/types.h"
+#include "jit/dispatch.hpp"
 #include "runtime/shmem_instance.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    m.def("prepare_direct_dispatch", &ascend_deepep::direct_jit::prepare,
+          pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("get_shmem_unique_id", &GetShmemUniqueId);
     m.def("get_shmem_bootstrap", &GetShmemBootstrap);
     // Keep the Python dtype contract tied to the native V1 dispatch path.

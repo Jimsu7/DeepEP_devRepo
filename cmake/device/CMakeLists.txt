@@ -39,7 +39,6 @@ set(_ll_sources
 # Other device kernels keep the upstream multi-backend build unchanged.
 set(_other_sources
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/notify/notify.cpp"
-    "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/dispatch.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/combine.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/reuse.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/combine_ep8.cpp"
@@ -100,8 +99,8 @@ set_target_properties(deepep_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
 # Separate translation units and library preserve both backends' device ABI.
 set(_direct "${DEEPEP_SOURCE_DIR}/csrc/direct")
 add_library(deepep_clos_kernels SHARED
+    "${_direct}/kernels/abi.cpp"
     "${_direct}/kernels/dispatch/dispatch_layout.cpp" "${_direct}/kernels/notify/notify_dispatch.cpp"
-    "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
     "${_direct}/kernels/notify/notify_combine.cpp" "${_direct}/kernels/combine/combine.cpp"
     "${_direct}/kernels/combine/combine_udma.cpp" "${_direct}/kernels/expand/expand.cpp"
     "${_direct}/kernels/aggregate/aggregate.cpp")
@@ -119,6 +118,5 @@ set_target_properties(deepep_clos_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TR
 # Preserve the source build's translation-unit grouping. In particular its
 # local expand/aggregate helpers share the SHMEM/SIMT setup from notify.
 set_source_files_properties(
-    "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
     "${_direct}/kernels/combine/combine.cpp" "${_direct}/kernels/combine/combine_udma.cpp"
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)

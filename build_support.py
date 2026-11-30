@@ -497,9 +497,17 @@ def bundle_kernel_sources(destination, configuration):
     """Ship the device headers the installed wheel compiles through DeepJIT."""
     kernel_src = destination / "_kernel_src"
     csrc_out = kernel_src / "csrc"
+    dispatch_entries = {
+        "kernels/dispatch/dispatch.cpp",
+        "direct/kernels/dispatch/dispatch.cpp",
+        "direct/kernels/dispatch/dispatch_udma.cpp",
+    }
+    inputs = {"mesh": [], "direct": []}
     for path in (ROOT / "csrc").rglob("*"):
-        if path.is_file() and path.suffix in {".h", ".hpp"}:
-            target = csrc_out / path.relative_to(ROOT / "csrc")
+        relative = path.relative_to(ROOT / "csrc")
+        if path.is_file() and (path.suffix in {".h", ".hpp"} or relative.as_posix() in dispatch_entries):
+            target = csrc_out / relative
+            inputs["direct" if relative.parts[0] == "direct" else "mesh"].append(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     include_out = destination / "include"
@@ -512,6 +520,25 @@ def bundle_kernel_sources(destination, configuration):
         source = shmem_source / sub
         if source.is_dir():
             shutil.copytree(source, kernel_src / "shmem" / sub, dirs_exist_ok=True)
+    # The existing kernels use quoted relative includes. Bisheng resolves them;
+    # DeepJIT hashes top-level generated code plus this identity of the bundled inputs.
+    # Keep the Direct and Mesh namespaces separate across wheel upgrades.
+    common = hashlib.sha256()
+    for key in ("cann", "shmem", "device_compiler_sha256"):
+        common.update(json.dumps(configuration.get(key), sort_keys=True).encode() + b"\0")
+    for directory in (include_out, kernel_src / "shmem"):
+        for path in sorted(directory.rglob("*")):
+            if path.is_file():
+                common.update(path.relative_to(destination).as_posix().encode() + b"\0")
+                common.update(hashlib.sha256(path.read_bytes()).digest())
+    signatures = []
+    for backend, paths in inputs.items():
+        stamp = common.copy()
+        for path in sorted(paths):
+            stamp.update(path.relative_to(csrc_out).as_posix().encode() + b"\0")
+            stamp.update(hashlib.sha256(path.read_bytes()).digest())
+        signatures.append(f"{backend} {stamp.hexdigest()}\n")
+    (kernel_src / "dispatch-sources.sha256").write_text("".join(signatures), encoding="ascii")
     if not configuration.get("megamoe", {}).get("enabled", False):
         return
     # MegaMoE device code is compiled on demand; its headers and the pinned

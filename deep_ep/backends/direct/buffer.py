@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import warnings
 from contextlib import contextmanager
+from pathlib import Path
 from threading import RLock
 from typing import Any, List, Optional, Tuple, Union
 
@@ -1266,6 +1267,18 @@ def _prepare_shmem_bootstrap(
         raise RuntimeError("CANN SHMEM already has an active Buffer for a different group or configuration")
     if any(peer[1] != state or peer[2] != uid for peer in peers):
         raise RuntimeError("inconsistent active SHMEM sessions across EP ranks")
+    # Agree on JIT failures while every rank is still outside SHMEM startup.
+    error = None
+    try:
+        native.prepare_direct_dispatch(
+            str(Path(__file__).resolve().parents[2]), transport == "udma", udma_schedule == "token"
+        )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    errors = _bootstrap_all_gather(group, comm, size, error)
+    failures = [f"rank {i}: {detail}" for i, detail in enumerate(errors) if detail is not None]
+    if failures:
+        raise RuntimeError("Direct Dispatch preparation failed: " + "; ".join(failures))
     if state or ip_port is not None:
         return uid, key
 

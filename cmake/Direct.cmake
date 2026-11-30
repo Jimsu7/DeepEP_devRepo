@@ -19,11 +19,14 @@ find_library(_platform NAMES platform PATHS "${ASCEND_HOME_PATH}/lib64" REQUIRED
 set(_direct_root "${CMAKE_SOURCE_DIR}/csrc/direct")
 pybind11_add_module(_clos_C NO_EXTRAS
     "${_direct_root}/bindings/pybind.cpp" "${_direct_root}/bindings/torch_classes.cpp"
+    "${_direct_root}/jit/dispatch.cpp"
     "${_direct_root}/ops/launcher.cpp" "${_direct_root}/runtime/shmem_instance.cpp"
     "${_direct_root}/runtime/buffer_runtime.cpp"
     "${_direct_root}/ops/aggregate.cpp" "${_direct_root}/ops/combine.cpp"
     "${_direct_root}/ops/dispatch.cpp" "${_direct_root}/ops/expand.cpp")
-target_include_directories(_clos_C PRIVATE "${_direct_root}"
+target_compile_features(_clos_C PRIVATE cxx_std_20)
+deepep_apply_deepjit(_clos_C)
+target_include_directories(_clos_C PRIVATE "${_direct_root}" "${CMAKE_SOURCE_DIR}/csrc"
     ${TORCH_INCLUDE_DIRS} "${_torch_npu_root}/include" "${_torch_npu_root}/.."
     "${ASCEND_HOME_PATH}/include" "${ASCEND_HOME_PATH}/include/experiment/runtime"
     "${SHMEM_ROOT}/include" "${SHMEM_ROOT}/src")
