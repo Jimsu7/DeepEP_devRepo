@@ -17,27 +17,17 @@ from deep_ep import _machine
 from deep_ep._compat import keyword_aliases
 
 
-def topology(kind="clos"):
-    levels = [{"net_type": "CLOS", "rank_addr_list": [{"addr_type": "EID", "addr": "00" * 16, "ports": ["0/0"]}]}]
-    edges = [{"local_a": str(i), "local_a_ports": ["0/0"], "topo_type": "CLOS"} for i in range(16)]
-    if kind == "mesh_clos":
-        levels.append(dict(levels[0], net_type="MESH"))
-        edges.append({"local_a": "8", "local_b": "9", "local_a_ports": ["0/1"]})
-    root = {"rank_list": [{"device_id": 0, "local_id": 8, "level_list": levels}]}
-    return root, {"edge_list": edges}
-
-
 def test_clos_sixteen_does_not_assume_eight_card_servers():
-    root, topo = topology()
+    root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
     assert _machine.classify_root(root, topo, 0) == "global_clos"
-    assert _machine.classify_root(*topology("mesh_clos"), 0) == "mesh_and_clos"
+    assert _machine.classify_root(*driver_v2_topology("mesh_clos"), 0) == "mesh_clos"
     root["rank_list"][0]["level_list"][0]["net_type"] = "TOPO_FILE_DESC"
     assert _machine.classify_root(root, topo, 0) == "global_clos"
 
 
 @pytest.mark.parametrize("fault", ["device", "duplicate", "empty", "eid", "mismatch", "pcie"])
 def test_incomplete_or_ambiguous_evidence_is_rejected(fault):
-    root, topo = topology()
+    root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
     rank = root["rank_list"][0]
     if fault == "device":
         rank["device_id"] = 4
@@ -160,6 +150,7 @@ def test_missing_default_and_sdk_requires_explicit_selection(monkeypatch, defaul
 @pytest.mark.parametrize(
     "legacy,partial,actual",
     [
+        ("global_clos", False, "global_clos"),
         ("mesh_clos", False, "mesh_clos"),
         ("mesh_pcie", False, "mesh_pcie"),
         ("mesh_pcie", True, "mesh_pcie"),
@@ -177,7 +168,8 @@ def test_weak_default_uses_sdk_evidence(monkeypatch, default_rootinfo, legacy, p
         "shmem_sdk",
         "sdk-root-hash",
     )
-    assert "local_id" in result and "mesh_domain" in result
+    assert result["local_id"] == "9"
+    assert ("mesh_domain" in result) == (actual != "global_clos")
     query.assert_called_once_with(0)
 
 
@@ -265,7 +257,7 @@ def test_ubx_selects_mesh_family_without_changing_ll_communication(monkeypatch, 
     assert "DEEPEP_LL_BACKEND" not in os.environ
 
 
-def test_decisive_legacy_default_never_queries_sdk(default_rootinfo):
+def test_valid_v2_default_never_queries_sdk(default_rootinfo):
     source = write_clos_files(default_rootinfo.parent)
     default_rootinfo.write_bytes(source.read_bytes())
     result = _machine.detect_physical(0)
@@ -273,11 +265,11 @@ def test_decisive_legacy_default_never_queries_sdk(default_rootinfo):
 
 
 @pytest.mark.parametrize("fault", ["invalid_json", "conflicting_declarations"])
-def test_invalid_legacy_default_never_queries_sdk(default_rootinfo, fault):
+def test_invalid_v2_default_never_queries_sdk(default_rootinfo, fault):
     if fault == "invalid_json":
         default_rootinfo.write_bytes(b"invalid JSON")
     else:
-        root, topo = topology()
+        root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
         root["rank_list"][0]["level_list"][0]["net_type"] = "MESH"
         default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, topo).read_bytes())
     with pytest.raises(ValueError):
@@ -397,7 +389,7 @@ def write_topology(tmp_path, root, topo):
 
 
 def write_clos_files(tmp_path):
-    return write_topology(tmp_path, *topology())
+    return write_topology(tmp_path, *driver_v2_topology("global_clos"))
 
 
 def driver_v2_topology(kind, *, nodes=None):

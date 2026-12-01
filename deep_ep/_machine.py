@@ -35,15 +35,6 @@ def normalize_machine_type(value):
 # Only the migrated implementation takes an engine argument internally. Mesh+Clos
 # retains its own initialization contract and mixed-engine configuration.
 _TRANSPORT_BY_MACHINE = {"global_clos": "udma", "mesh_pcie": "mte"}
-# A legacy graph can constrain the family even when it lacks the protocols
-# needed to select a backend. Only an independent SDK result may complete it.
-_LEGACY_CANDIDATES = {
-    "mesh_and_clos": ("mesh_clos",),
-    "mesh4": ("mesh_pcie", "mesh_clos"),
-    "partial_mesh": ("mesh_pcie", "mesh_clos"),
-    "partial_clos": ("global_clos", "mesh_clos"),
-    "unresolved": ("global_clos", "mesh_clos", "mesh_pcie"),
-}
 
 
 def read_json(path):
@@ -87,58 +78,6 @@ def _rank_ports(root, physical):
     if not endpoints_by_level:
         raise ValueError("rootinfo has no usable NPU endpoint records")
     return local_id, endpoints_by_level
-
-
-def _legacy_fabric(local_id, declarations, topology):
-    edges = topology.get("edge_list")
-    if not isinstance(edges, list):
-        raise ValueError("legacy topology requires an edge_list")
-    neighbors = {}
-    clos = False
-    for edge in edges:
-        if not isinstance(edge, dict) or edge.get("local_a") is None:
-            raise ValueError("invalid legacy topology edge")
-        a = str(edge["local_a"])
-        b = str(edge["local_b"]) if "local_b" in edge else None
-        if "local_b" in edge and (edge["local_b"] is None or a == b):
-            raise ValueError("invalid legacy topology peer")
-        ports = edge.get("local_a_ports")
-        if not isinstance(ports, list) or not ports or not all(isinstance(port, str) and port for port in ports):
-            raise ValueError("invalid legacy topology ports")
-        if not any("/" in port for port in ports):
-            continue  # Host links cannot establish an NPU fabric.
-        if b is not None and edge.get("topo_type") != "CLOS":
-            neighbors.setdefault(a, set()).add(b)
-            neighbors.setdefault(b, set()).add(a)
-        elif local_id in (a, b):
-            clos = True
-
-    local_peers = neighbors.get(local_id, set())
-    mesh = bool(local_peers)
-    evidence = {"local_id": local_id}
-    if mesh:
-        evidence["legacy_mesh_peers"] = local_peers
-    declared_mesh = "MESH" in declarations
-    declared_clos = "CLOS" in declarations
-    if not mesh and not clos:
-        # The old inventory can omit this chip's NPU links. A declared fabric
-        # still rules out backends that do not have it.
-        if declared_mesh:
-            return ("mesh_and_clos" if declared_clos else "partial_mesh"), evidence
-        return ("partial_clos" if declared_clos else "unresolved"), evidence
-    descriptor = "TOPO_FILE_DESC" in declarations
-    if (
-        (declared_mesh and not mesh)
-        or (declared_clos and not clos)
-        or (not descriptor and (mesh != declared_mesh or clos != declared_clos))
-    ):
-        raise ValueError("rootinfo and topology disagree about current-device fabrics")
-    if clos:
-        return ("mesh_and_clos" if mesh else "global_clos"), evidence
-    domain = {local_id} | local_peers
-    if len(domain) == 4 and all(neighbors.get(node) == domain - {node} for node in domain):
-        return "mesh4", evidence
-    return "partial_mesh", evidence
 
 
 def _driver_edge(edge, peers):
@@ -200,7 +139,7 @@ def _active_link_ports(endpoints_by_level, link_ports):
     return active
 
 
-def _driver_fabric(local_id, endpoints_by_level, topology, known_mesh_peers):
+def _driver_fabric(local_id, endpoints_by_level, topology, known_mesh_peers=frozenset()):
     """Match active EIDs to device links in a complete HCCL v2 driver inventory."""
     peers = {str(peer["local_id"]) for peer in topology.get("peer_list", [])}
     edges = topology.get("edge_list", [])
@@ -211,7 +150,7 @@ def _driver_fabric(local_id, endpoints_by_level, topology, known_mesh_peers):
         or len(peers) != topology.get("peer_count")
         or len(edges) != topology.get("edge_count")
     ):
-        raise ValueError("incomplete or unsupported driver topology inventory")
+        raise ValueError("incomplete or unsupported v2 driver topology inventory; specify machine_type explicitly")
 
     neighbors = {peer: set() for peer in peers}
     active_neighbors = set()
@@ -292,21 +231,39 @@ def _root_fabric(root, topology, physical, previous=None):
     local_id, endpoints = _rank_ports(root, physical)
     if previous is not None and previous["local_id"] != local_id:
         raise ValueError(f"default and SDK RootInfo disagree on local_id ({previous['local_id']} vs {local_id})")
-    if {"version", "peer_count", "peer_list", "edge_count"}.intersection(topology) or any(
-        {"position", "link_type", "protocols", "net_layer"}.intersection(e) for e in topology.get("edge_list", [])
-    ):
-        if root.get("version", "2.0") != "2.0":
-            raise ValueError("unsupported rootinfo version for driver topology")
-        known_peers = previous.get("legacy_mesh_peers", set()) if previous is not None else set()
-        return _driver_fabric(local_id, endpoints, topology, known_peers)
-    return _legacy_fabric(local_id, {kind for kind, _ in endpoints}, topology)
+    if root.get("version", "2.0") != "2.0":
+        raise ValueError("unsupported rootinfo version for driver topology")
+    known_peers = previous["mesh_peers"] if previous is not None else frozenset()
+    return _driver_fabric(local_id, endpoints, topology, known_peers)
 
 
 def classify_root(root, topology, physical):
-    kind, _ = _root_fabric(root, topology, physical)
-    if kind in ("partial_mesh", "partial_clos", "unresolved"):
-        raise ValueError("incomplete NPU topology")
-    return kind
+    return _root_fabric(root, topology, physical)[0]
+
+
+def _default_graph_evidence(root, topo, physical):
+    """Keep usable identity and link evidence while requesting a v2 inventory."""
+    if root.get("version", "2.0") != "2.0":
+        raise ValueError("unsupported rootinfo version for driver topology")
+    local_id, endpoints = _rank_ports(root, physical)
+    required = {key[0] for key in endpoints} & {"MESH", "CLOS"}
+    peers = set()
+    for edge in topo["edge_list"]:
+        a, b = edge.get("local_a"), edge.get("local_b")
+        ports = edge.get("local_a_ports")
+        if a is None or ("local_b" in edge and (b is None or str(a) == str(b))):
+            raise ValueError("invalid driver topology edge")
+        if not isinstance(ports, list) or not ports or not all(isinstance(port, str) and port for port in ports):
+            raise ValueError("invalid driver topology ports")
+        a, b = str(a), str(b) if b is not None else None
+        if local_id not in (a, b) or not any("/" in port for port in ports):
+            continue
+        if edge.get("topo_type") == "CLOS" or b is None:
+            required.add("CLOS")
+        else:
+            required.add("MESH")
+            peers.add(b if local_id == a else a)
+    return {"local_id": local_id, "mesh_peers": peers, "required": required}
 
 
 def physical_device():
@@ -355,7 +312,7 @@ def sdk_rootinfo(physical):
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
-def _classify_source(physical, document, directory=None, previous=None):
+def _classify_source(physical, document, directory=None, previous=None, *, supplement=False):
     root, root_hash = document
     topo_path = Path(root["topo_file_path"])
     if directory is not None:
@@ -363,6 +320,13 @@ def _classify_source(physical, document, directory=None, previous=None):
     elif not topo_path.is_absolute():
         raise ValueError("SHMEM RootInfo must identify the absolute driver topology path")
     topo, topo_hash = read_json(topo_path)
+    if supplement and "version" not in topo and not {"peer_list", "peer_count", "edge_count"}.intersection(topo):
+        edges = topo.get("edge_list")
+        if isinstance(edges, list) and not any(
+            not isinstance(edge, dict) or {"position", "link_type", "protocols", "net_layer"}.intersection(edge)
+            for edge in edges
+        ):
+            return None, _default_graph_evidence(root, topo, physical)
     kind, evidence = _root_fabric(root, topo, physical, previous)
     return {
         "machine_type": kind,
@@ -371,7 +335,7 @@ def _classify_source(physical, document, directory=None, previous=None):
         "rootinfo_sha256": root_hash,
         "topology_sha256": topo_hash,
         **evidence,
-    }
+    }, None
 
 
 def detect_physical(physical, rootinfo_path=None):
@@ -381,12 +345,10 @@ def detect_physical(physical, rootinfo_path=None):
     path = Path(rootinfo_path or "/etc/hccl_rootinfo.json")
     previous = None
     if path.exists():
-        previous = _classify_source(physical, read_json(path), path.parent)
-        if previous["machine_type"] not in _LEGACY_CANDIDATES:
-            return previous
-        reason = f"{path} has a legacy {previous['machine_type']} graph without link protocol evidence"
-        if rootinfo_path is not None:
-            raise ValueError(f"{reason}; specify machine_type explicitly")
+        selection, previous = _classify_source(physical, read_json(path), path.parent, supplement=rootinfo_path is None)
+        if selection is not None:
+            return selection
+        reason = f"{path} references a driver graph without v2 metadata"
     elif rootinfo_path is not None:
         raise ValueError(f"explicit rootinfo is missing: {path}")
     else:
@@ -399,14 +361,13 @@ def detect_physical(physical, rootinfo_path=None):
     if generated is None:
         raise ValueError(f"{reason}; SDK RootInfo query unavailable; specify machine_type explicitly")
     try:
-        selection = _classify_source(physical, generated, previous=previous)
-        kind = selection["machine_type"]
-        if kind in _LEGACY_CANDIDATES:
-            raise ValueError(f"SDK driver graph is inconclusive ({kind})")
-        if previous is not None and kind not in _LEGACY_CANDIDATES[previous["machine_type"]]:
-            raise ValueError(
-                f"default and SDK topologies disagree on NPU fabrics ({previous['machine_type']} vs {kind})"
-            )
+        selection, _ = _classify_source(physical, generated, previous=previous)
+        if previous is not None:
+            kind = selection["machine_type"]
+            if ("MESH" in previous["required"] and kind == "global_clos") or (
+                "CLOS" in previous["required"] and kind == "mesh_pcie"
+            ):
+                raise ValueError(f"default and SDK topologies disagree on NPU fabrics ({kind})")
     except Exception as exc:
         raise ValueError(f"{reason}; SDK topology check failed: {exc}; specify machine_type explicitly") from exc
     return selection

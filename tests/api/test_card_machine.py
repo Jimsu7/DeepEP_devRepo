@@ -42,7 +42,6 @@ def card_topology():
 
 def test_explicit_legacy_card_graph_requires_transport_evidence(monkeypatch, tmp_path):
     root, topo = card_topology()
-    assert _machine.classify_root(root, topo, 3) == "mesh4"
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo))
     root["topo_file_path"] = str(topo_path)
@@ -51,23 +50,6 @@ def test_explicit_legacy_card_graph_requires_transport_evidence(monkeypatch, tmp
     monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: pytest.fail("explicit file must be authoritative"))
     with pytest.raises(ValueError, match="machine_type"):
         _machine.detect(root_path)
-
-
-@pytest.mark.parametrize("fault", ["missing_edge", "extra_peer", "host_only", "invalid_eid"])
-def test_card_incomplete_topology_is_rejected(fault):
-    root, topo = card_topology()
-    if fault == "missing_edge":
-        topo["edge_list"].pop(0)
-    elif fault == "extra_peer":
-        edge = copy.deepcopy(topo["edge_list"][0])
-        edge["local_b"] = "22"
-        topo["edge_list"].append(edge)
-    elif fault == "host_only":
-        root["rank_list"][0]["level_list"].pop(0)
-    else:
-        root["rank_list"][0]["level_list"][0]["rank_addr_list"][0]["addr"] = "bad"
-    with pytest.raises(ValueError):
-        _machine.classify_root(root, topo, 3)
 
 
 @pytest.fixture
