@@ -40,7 +40,6 @@ _TRANSPORT_BY_MACHINE = {"global_clos": "udma", "mesh_pcie": "mte"}
 _MACHINE_BY_BOARD = {
     0x03: "mesh_clos",
     0x07: "mesh_clos",
-    0x44: "mesh_clos",
     0x46: "global_clos",
     0x48: "global_clos",
     0x6C: "mesh_pcie",
@@ -259,7 +258,9 @@ def _driver_fabric(local_id, endpoints_by_level, topology):
         len(mesh_instances[peer]) != 1 or neighbors[peer] != domain - {peer} for peer in domain
     ):
         if active_clos:
-            return "asymmetric_mesh_and_clos", {
+            # The active endpoints establish the fabric family. HT additionally
+            # needs a complete Mesh domain; LL checks its own peer mappings.
+            return "mesh_clos", {
                 "local_id": local_id,
                 "mesh_ht_layout_error": "Mesh HT cannot verify a complete active Mesh domain from the driver topology",
             }
@@ -340,11 +341,35 @@ def detect(rootinfo_path=None):
     return detect_physical(physical_device(), rootinfo_path)
 
 
+def sdk_rootinfo(physical):
+    """Query only this package's SHMEM in an isolated process, before bootstrap."""
+    directory = Path(__file__).resolve().parent
+    if not (directory / "_build_info.json").exists() and not (directory / ".libs").exists():
+        from importlib.machinery import EXTENSION_SUFFIXES
+
+        if not any((directory / ("_C" + suffix)).is_file() for suffix in EXTENSION_SUFFIXES):
+            return None  # Source checkout without a bundled SDK.
+    query = subprocess.run(
+        [sys.executable, "-I", "-B", str(directory / "_native.py"), "--rootinfo", str(physical)],
+        capture_output=True,
+        timeout=15,
+    )
+    if query.returncode == 69:  # EX_UNAVAILABLE: this SDK lacks the probe function.
+        return None
+    if query.returncode:
+        detail = query.stderr[-1500:].decode("utf-8", "replace").strip()
+        raise RuntimeError(f"SHMEM RootInfo probe for device {physical} failed ({query.returncode}): {detail}")
+    raw = query.stdout
+    if not raw or len(raw) > 16 * 1024 * 1024:
+        raise ValueError("invalid SHMEM RootInfo size")
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
 def detect_physical(physical, rootinfo_path=None):
     """Use the runtime classification rules without selecting/initializing an NPU.
 
     The caller supplies a physical chip ID, not a framework-visible device index
-    or EP rank. File reads and bounded DCMI management queries are the only probes.
+    or EP rank. SDK and DCMI management queries run in bounded helper processes.
     """
     if isinstance(physical, bool) or not isinstance(physical, int) or not 0 <= physical < 2**32:
         raise ValueError("physical device must be an unsigned 32-bit chip ID")
@@ -352,39 +377,42 @@ def detect_physical(physical, rootinfo_path=None):
     if path.exists():
         root, root_hash = read_json(path)
         topo_path = path.parent / root["topo_file_path"]
-        topo, topo_hash = read_json(topo_path)
-        kind, evidence = _root_fabric(root, topo, physical)
-        if kind in ("mesh_and_clos", "asymmetric_mesh_and_clos"):
-            evidence["board"] = board_id(physical)
-            if kind == "asymmetric_mesh_and_clos" and evidence["board"] != 0x44:
-                raise ValueError("asymmetric Mesh/Clos topology requires a validated UBX board")
-            if _MACHINE_BY_BOARD.get(evidence["board"]) != "mesh_clos":
-                raise ValueError("Mesh+Clos board is not validated; specify machine_type")
-            kind = "mesh_clos"
-        elif kind == "mesh4":
-            evidence["board"] = board_id(physical)
-            if _MACHINE_BY_BOARD.get(evidence["board"]) != "mesh_pcie":
-                raise ValueError("four-card Mesh requires MESH_PCIE board 0x6c")
-            kind = "mesh_pcie"
-        return {
-            "machine_type": kind,
-            "source": "rootinfo",
-            "physical_device": physical,
-            "rootinfo_sha256": root_hash,
-            "topology_sha256": topo_hash,
-            **evidence,
-        }
-    if rootinfo_path is not None:
-        raise ValueError(f"explicit rootinfo is missing: {path}")
-    board = board_id(physical)
-    kind = _MACHINE_BY_BOARD.get(board)
-    if kind is None:
-        raise ValueError(f"no rootinfo and no validated rule for board 0x{board:02x}; specify machine_type")
+        source = "rootinfo"
+    else:
+        if rootinfo_path is not None:
+            raise ValueError(f"explicit rootinfo is missing: {path}")
+        generated = sdk_rootinfo(physical)
+        if generated is None:
+            board = board_id(physical)
+            kind = _MACHINE_BY_BOARD.get(board)
+            if kind is None:
+                raise ValueError(f"no rootinfo and no validated rule for board 0x{board:02x}; specify machine_type")
+            return {"machine_type": kind, "source": "dcmi_board_rule", "physical_device": physical, "board": board}
+        root, root_hash = generated
+        topo_path = Path(root["topo_file_path"])
+        if not topo_path.is_absolute():
+            raise ValueError("SHMEM RootInfo must identify the absolute driver topology path")
+        source = "shmem_sdk"
+
+    topo, topo_hash = read_json(topo_path)
+    kind, evidence = _root_fabric(root, topo, physical)
+    if kind == "mesh_and_clos":
+        evidence["board"] = board_id(physical)
+        if _MACHINE_BY_BOARD.get(evidence["board"]) != "mesh_clos":
+            raise ValueError("Mesh+Clos board is not validated; specify machine_type")
+        kind = "mesh_clos"
+    elif kind == "mesh4":
+        evidence["board"] = board_id(physical)
+        if _MACHINE_BY_BOARD.get(evidence["board"]) != "mesh_pcie":
+            raise ValueError("four-card Mesh requires MESH_PCIE board 0x6c")
+        kind = "mesh_pcie"
     return {
         "machine_type": kind,
-        "source": "dcmi_board_rule",
+        "source": source,
         "physical_device": physical,
-        "board": board,
+        "rootinfo_sha256": root_hash,
+        "topology_sha256": topo_hash,
+        **evidence,
     }
 
 

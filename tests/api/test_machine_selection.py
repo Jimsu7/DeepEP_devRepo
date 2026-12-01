@@ -141,6 +141,7 @@ def test_explicit_missing_rootinfo_does_not_use_known_board(monkeypatch, tmp_pat
 def default_rootinfo(monkeypatch, tmp_path):
     path = tmp_path / "hccl_rootinfo.json"
     monkeypatch.setattr(_machine, "Path", lambda value: path if value == "/etc/hccl_rootinfo.json" else Path(value))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: None)
     return path
 
 
@@ -149,7 +150,6 @@ def default_rootinfo(monkeypatch, tmp_path):
     [
         (0x03, "mesh_clos"),
         (0x07, "mesh_clos"),
-        (0x44, "mesh_clos"),
         (0x46, "global_clos"),
         (0x48, "global_clos"),
         (0x6C, "mesh_pcie"),
@@ -167,18 +167,19 @@ def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo,
     assert queries == [13]
 
 
-@pytest.mark.parametrize("board", [0x2D, 0x68, 0xFF])
+@pytest.mark.parametrize("board", [0x2D, 0x44, 0x68, 0xFF])
 def test_missing_default_rootinfo_rejects_unsupported_board(monkeypatch, default_rootinfo, board):
     monkeypatch.setattr(_machine, "board_id", lambda _: board)
     with pytest.raises(ValueError, match="no validated rule"):
         _machine.detect_physical(0)
 
 
-def test_ubx_legacy_mesh_clos_rootinfo(monkeypatch, tmp_path):
+def test_ubx_board_alone_cannot_disambiguate_legacy_mesh_clos_rootinfo(monkeypatch, tmp_path):
     root, topo = topology("mesh_clos")
     root_path = write_topology(tmp_path, root, topo)
     monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
-    assert _machine.detect_physical(0, root_path)["machine_type"] == "mesh_clos"
+    with pytest.raises(ValueError, match="specify machine_type"):
+        _machine.detect_physical(0, root_path)
 
 
 def test_ubx_selects_mesh_family_without_changing_ll_communication(monkeypatch, default_rootinfo):
@@ -187,11 +188,20 @@ def test_ubx_selects_mesh_family_without_changing_ll_communication(monkeypatch, 
     monkeypatch.delenv("DEEPEP_LL_BACKEND", raising=False)
     monkeypatch.setattr(sys.modules[ElasticBuffer.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "physical_device", lambda: 0)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    root, topo = driver_v2_topology("mesh_clos")
+    topo["edge_list"].pop(0)
+    topo["edge_count"] -= 1
+    graph = default_rootinfo.parent / "topology.json"
+    graph.write_text(json.dumps(topo), encoding="utf-8")
+    root["topo_file_path"] = str(graph)
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda physical: (root, "sdk-root-hash"))
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("SDK and driver evidence is sufficient"))
     calls = []
     monkeypatch.setattr(ElasticBuffer.__base__, "__init__", lambda self, group, **opts: calls.append(opts))
     instance = ElasticBuffer(None)
     assert instance.machine_type == "mesh_clos" and calls == [{}]
+    assert instance.machine_selection["source"] == "shmem_sdk"
+    assert instance.machine_selection["mesh_ht_layout_error"]
     assert "DEEPEP_LL_BACKEND" not in os.environ
 
 
@@ -381,7 +391,7 @@ def test_driver_v2_topology_selects_without_board_query(monkeypatch, tmp_path, k
 
 
 @pytest.mark.parametrize("fault", ["asymmetric_mesh", "inactive_mesh_port"])
-def test_ubx_with_mesh_and_clos_evidence_needs_no_ht_clique(monkeypatch, tmp_path, fault):
+def test_active_mesh_and_clos_on_asymmetric_graph_selects_without_board(monkeypatch, tmp_path, fault):
     root, topo = driver_v2_topology("mesh_clos")
     if fault == "asymmetric_mesh":
         # The inventory is complete, but two peers other than this rank have no direct link.
@@ -400,14 +410,10 @@ def test_ubx_with_mesh_and_clos_evidence_needs_no_ht_clique(monkeypatch, tmp_pat
         }
     )
     root_path = write_topology(tmp_path, root, topo)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("structural detection must not read a board"))
     result = _machine.detect_physical(0, root_path)
-    assert result["machine_type"] == "mesh_clos" and result["board"] == 0x44
+    assert result["machine_type"] == "mesh_clos" and "board" not in result
     assert result["mesh_ht_layout_error"] and "mesh_domain" not in result
-    for board in (0x03, 0xFF):
-        monkeypatch.setattr(_machine, "board_id", lambda _: board)
-        with pytest.raises(ValueError):
-            _machine.detect_physical(0, root_path)
 
 
 def test_ubx_compatibility_requires_an_active_npu_clos_endpoint(monkeypatch, tmp_path):
@@ -415,7 +421,7 @@ def test_ubx_compatibility_requires_an_active_npu_clos_endpoint(monkeypatch, tmp
     level = root["rank_list"][0]["level_list"][0]
     # Host RoCE and PCIe egress edges remain in the driver graph.
     level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["1/0"]]
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x44)
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("host RoCE cannot establish NPU Clos"))
     with pytest.raises(ValueError):
         _machine.detect_physical(0, write_topology(tmp_path, root, topo))
 

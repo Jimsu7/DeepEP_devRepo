@@ -72,6 +72,12 @@ def _collective_check(runtime, error, signature, operation, phase=0, *, force=Fa
         raise ValueError(f"{operation} ranks disagree on call parameters or configured capacity")
 
 
+def _require_mesh_ht_layout(buffer):
+    error = getattr(buffer, "machine_selection", {}).get("mesh_ht_layout_error")
+    if error:
+        raise ValueError(error)
+
+
 def _payload_empty(shape, *, dtype, device):
     import torch
 
@@ -466,17 +472,28 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
-            if runtime.low_latency_comm_args is None and not getattr(native, "shmem_dynamic_meta", False):
-                # The fixed-address SDK can load LL after SHMEM is live. All ranks
-                # agree on first-use preparation before any rank submits LL work.
-                from ..._jit import preload_mesh
-
+            check_peers = bool(getattr(self, "machine_selection", {}).get("mesh_ht_layout_error"))
+            fixed_sdk = not getattr(native, "shmem_dynamic_meta", False)
+            if runtime.low_latency_comm_args is None and (fixed_sdk or check_peers):
+                # LL can use a different rank layout from HT. Check the native
+                # transport's local peer table; an EP group also checks its peers.
                 error = None
+                comm_args = None
                 try:
-                    preload_mesh(native, low_latency=True)
+                    if fixed_sdk:
+                        from ..._jit import preload_mesh
+
+                        preload_mesh(native, low_latency=True)
+                    if check_peers:
+                        with npu.stream(runtime.stream):
+                            comm_args = self._upload_low_latency(
+                                native.low_latency_comm_args(runtime.native), hidden.device
+                            )
                 except Exception as exc:
                     error = exc
                 _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+                if check_peers:
+                    runtime.low_latency_comm_args = comm_args
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -706,7 +723,10 @@ class ElasticBuffer:
         LL returns no expanded weights: its combine applies the saved weights
         internally, so expert output must not be preweighted. On a fixed-address
         SDK, the first LL call prepares the device entry and an existing EP group
-        checks preparation on all ranks before payload launch. With CPU sync
+        checks preparation on all ranks before payload launch. If automatic
+        selection cannot validate the HT rank layout, the first LL call checks
+        native peer mappings. An EP group shares the result across all ranks.
+        With explicit rank/world_size the caller handles peer failures. With CPU sync
         and an existing EP group LL returns exact R rows; otherwise it returns
         P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
         """
@@ -763,9 +783,7 @@ class ElasticBuffer:
         with runtime.notify_lock:
             error, signature = None, []
             try:
-                layout_error = getattr(self, "machine_selection", {}).get("mesh_ht_layout_error")
-                if layout_error:
-                    raise ValueError(layout_error)
+                _require_mesh_ht_layout(self)
                 if runtime.notify_failed:
                     raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 for name, value in (
@@ -1087,6 +1105,7 @@ class ElasticBuffer:
         with runtime.notify_lock:
             error, signature, retained = None, [], ()
             try:
+                _require_mesh_ht_layout(self)
                 if runtime.notify_failed:
                     raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 if type(async_with_compute_stream) is not bool or type(allocate_on_comm_stream) is not bool:
@@ -1354,6 +1373,7 @@ class ElasticBuffer:
             signature = []
             error = None
             try:
+                _require_mesh_ht_layout(self)
                 if runtime.notify_failed:
                     raise RuntimeError("A previous notify launch failed; recreate the distributed job")
                 if rank_dedup is None:

@@ -59,7 +59,11 @@ def main(argv=None):
         choices=("mesh_clos", "global_clos", "mesh_pcie"),
         help="Fail if auto-detection differs",
     )
-    parser.add_argument("--rootinfo", type=Path, help="Explicit rootinfo; missing/invalid files fail without fallback")
+    parser.add_argument(
+        "--rootinfo",
+        type=Path,
+        help="Use this RootInfo file. By default check /etc/hccl_rootinfo.json, then query the bundled SHMEM SDK.",
+    )
     parser.add_argument(
         "--implementation",
         choices=("installed", "source"),
@@ -91,7 +95,7 @@ def main(argv=None):
         selector, report["selector"] = load_selector(args.implementation)
         print(f"Selector: {report['selector']['path']}", flush=True)
         for physical in args.physical_devices:
-            print(f"Checking physical={physical} (DCMI query, if needed: 5s timeout)...", flush=True)
+            print(f"Checking physical={physical} (SDK probe up to 15s, legacy DCMI query up to 5s)...", flush=True)
             record = {"physical_device": physical, "selection": None, "passed": False, "error": None}
             try:
                 selection = selector.detect_physical(physical, args.rootinfo)
@@ -106,6 +110,8 @@ def main(argv=None):
                     evidence.append(f"local_id={selection['local_id']}")
                 if "mesh_domain" in selection:
                     evidence.append("mesh_domain=" + ",".join(selection["mesh_domain"]))
+                if "mesh_ht_layout_error" in selection:
+                    evidence.append(f"HT unavailable: {selection['mesh_ht_layout_error']}")
                 print(
                     f"physical={physical} machine_type={selection['machine_type']} source={selection['source']}",
                     *evidence,
