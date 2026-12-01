@@ -212,6 +212,31 @@ def test_explicit_weak_rootinfo_never_queries_sdk(default_rootinfo):
         _machine.detect_physical(0, default_rootinfo)
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_version_labels_do_not_change_incomplete_graph_policy(monkeypatch, default_rootinfo, explicit):
+    root, _ = driver_v2_topology("global_clos")
+    root["version"] = "2.1"
+    graph = {"version": "2.0", "edge_list": [{"local_a": 9, "local_a_ports": ["1/0"], "topo_type": "CLOS"}]}
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, graph).read_bytes())
+    if explicit:
+        with pytest.raises(ValueError, match="machine_type"):
+            _machine.detect_physical(0, default_rootinfo)
+        return
+
+    sdk_root, sdk_graph = driver_v2_topology("global_clos")
+    del sdk_root["version"]
+    sdk_graph["version"] = "2.1"
+    sdk_dir = default_rootinfo.parent / "sdk"
+    sdk_dir.mkdir()
+    write_topology(sdk_dir, sdk_root, sdk_graph)
+    query = Mock(return_value=(sdk_root, "sdk-root-hash"))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("global_clos", "shmem_sdk")
+    assert (result["rootinfo_version"], result["topology_version"]) == (None, "2.1")
+    query.assert_called_once_with(0)
+
+
 def test_sdk_must_preserve_known_mesh_neighbors(monkeypatch, default_rootinfo):
     write_legacy_default(default_rootinfo, "mesh_pcie")
     root, digest = sdk_response(default_rootinfo.parent, "mesh_pcie")
@@ -262,6 +287,20 @@ def test_valid_v2_default_never_queries_sdk(default_rootinfo):
     default_rootinfo.write_bytes(source.read_bytes())
     result = _machine.detect_physical(0)
     assert (result["machine_type"], result["source"]) == ("global_clos", "rootinfo")
+
+
+@pytest.mark.parametrize("root_version,graph_version", [(None, None), ("2.1", "2.0"), ("2.0", "2.1")])
+def test_complete_default_graph_selected_independently_of_version(default_rootinfo, root_version, graph_version):
+    root, graph = driver_v2_topology("mesh_pcie")
+    for document, label in ((root, root_version), (graph, graph_version)):
+        if label is None:
+            del document["version"]
+        else:
+            document["version"] = label
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, graph).read_bytes())
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("mesh_pcie", "rootinfo")
+    assert (result["rootinfo_version"], result["topology_version"]) == (root_version, graph_version)
 
 
 @pytest.mark.parametrize("fault", ["invalid_json", "conflicting_declarations"])
@@ -538,8 +577,10 @@ def test_one_descriptor_eid_cannot_prove_both_fabrics(tmp_path):
 def test_partial_or_conflicting_driver_v2_default_never_queries_sdk(default_rootinfo, fault):
     root, topo = driver_v2_topology("mesh_pcie")
     if fault == "count":
+        topo["version"] = "2.1"
         topo["edge_count"] += 1
     elif fault == "missing_edge_count":
+        del topo["version"]
         del topo["edge_count"]
     elif fault == "one_mesh_link_missing":
         topo["edge_list"].pop(0)

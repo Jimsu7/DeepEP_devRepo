@@ -64,7 +64,7 @@ def main(argv=None):
         type=Path,
         help=(
             "Use only this RootInfo file and its driver graph. Without this option, a missing default "
-            "/etc/hccl_rootinfo.json or a graph missing v2 metadata triggers one bundled SHMEM SDK query."
+            "/etc/hccl_rootinfo.json or a default graph listing only edge endpoints triggers one bundled SHMEM SDK query."
         ),
     )
     parser.add_argument(

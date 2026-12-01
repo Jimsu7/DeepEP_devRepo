@@ -140,17 +140,16 @@ def _active_link_ports(endpoints_by_level, link_ports):
 
 
 def _driver_fabric(local_id, endpoints_by_level, topology, known_mesh_peers=frozenset()):
-    """Match active EIDs to device links in a complete HCCL v2 driver inventory."""
+    """Match active EIDs to device links in the driver's peer and edge inventory."""
     peers = {str(peer["local_id"]) for peer in topology.get("peer_list", [])}
     edges = topology.get("edge_list", [])
     if (
-        topology.get("version") != "2.0"
-        or local_id not in peers
+        local_id not in peers
         or len(peers) != len(topology["peer_list"])
         or len(peers) != topology.get("peer_count")
         or len(edges) != topology.get("edge_count")
     ):
-        raise ValueError("incomplete or unsupported v2 driver topology inventory; specify machine_type explicitly")
+        raise ValueError("incomplete or inconsistent driver topology inventory; specify machine_type explicitly")
 
     neighbors = {peer: set() for peer in peers}
     active_neighbors = set()
@@ -231,8 +230,6 @@ def _root_fabric(root, topology, physical, previous=None):
     local_id, endpoints = _rank_ports(root, physical)
     if previous is not None and previous["local_id"] != local_id:
         raise ValueError(f"default and SDK RootInfo disagree on local_id ({previous['local_id']} vs {local_id})")
-    if root.get("version", "2.0") != "2.0":
-        raise ValueError("unsupported rootinfo version for driver topology")
     known_peers = previous["mesh_peers"] if previous is not None else frozenset()
     return _driver_fabric(local_id, endpoints, topology, known_peers)
 
@@ -242,9 +239,7 @@ def classify_root(root, topology, physical):
 
 
 def _default_graph_evidence(root, topo, physical):
-    """Keep usable identity and link evidence while requesting a v2 inventory."""
-    if root.get("version", "2.0") != "2.0":
-        raise ValueError("unsupported rootinfo version for driver topology")
+    """Keep identity and known links from a graph that only lists edge endpoints."""
     local_id, endpoints = _rank_ports(root, physical)
     required = {key[0] for key in endpoints} & {"MESH", "CLOS"}
     peers = set()
@@ -320,7 +315,7 @@ def _classify_source(physical, document, directory=None, previous=None, *, suppl
     elif not topo_path.is_absolute():
         raise ValueError("SHMEM RootInfo must identify the absolute driver topology path")
     topo, topo_hash = read_json(topo_path)
-    if supplement and "version" not in topo and not {"peer_list", "peer_count", "edge_count"}.intersection(topo):
+    if supplement and not {"peer_list", "peer_count", "edge_count"}.intersection(topo):
         edges = topo.get("edge_list")
         if isinstance(edges, list) and not any(
             not isinstance(edge, dict) or {"position", "link_type", "protocols", "net_layer"}.intersection(edge)
@@ -332,6 +327,8 @@ def _classify_source(physical, document, directory=None, previous=None, *, suppl
         "machine_type": kind,
         "source": "rootinfo" if directory is not None else "shmem_sdk",
         "physical_device": physical,
+        "rootinfo_version": root.get("version"),
+        "topology_version": topo.get("version"),
         "rootinfo_sha256": root_hash,
         "topology_sha256": topo_hash,
         **evidence,
@@ -348,7 +345,7 @@ def detect_physical(physical, rootinfo_path=None):
         selection, previous = _classify_source(physical, read_json(path), path.parent, supplement=rootinfo_path is None)
         if selection is not None:
             return selection
-        reason = f"{path} references a driver graph without v2 metadata"
+        reason = f"{path} references a driver graph without a peer inventory or typed links"
     elif rootinfo_path is not None:
         raise ValueError(f"explicit rootinfo is missing: {path}")
     else:
