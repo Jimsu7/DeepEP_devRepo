@@ -40,48 +40,16 @@ def card_topology():
     return root, {"edge_list": edges}
 
 
-def test_card_rootinfo_and_board_detection(monkeypatch, tmp_path):
+def test_explicit_legacy_card_graph_requires_transport_evidence(monkeypatch, tmp_path):
     root, topo = card_topology()
-    assert _machine.classify_root(root, topo, 3) == "mesh4"
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo))
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root))
     monkeypatch.setattr(_machine, "physical_device", lambda: 3)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x6C)
-    result = _machine.detect(root_path)
-    assert result["machine_type"] == "mesh_pcie"
-    assert result["source"] == "rootinfo" and result["physical_device"] == 3
-    monkeypatch.setattr(_machine, "board_id", lambda _: 3)
-    with pytest.raises(ValueError, match="requires MESH_PCIE"):
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: pytest.fail("explicit file must be authoritative"))
+    with pytest.raises(ValueError, match="machine_type"):
         _machine.detect(root_path)
-
-
-@pytest.mark.parametrize("fault", ["missing_edge", "extra_peer", "host_only", "invalid_eid"])
-def test_card_incomplete_topology_is_rejected(fault):
-    root, topo = card_topology()
-    if fault == "missing_edge":
-        topo["edge_list"].pop(0)
-    elif fault == "extra_peer":
-        edge = copy.deepcopy(topo["edge_list"][0])
-        edge["local_b"] = "22"
-        topo["edge_list"].append(edge)
-    elif fault == "host_only":
-        root["rank_list"][0]["level_list"].pop(0)
-    else:
-        root["rank_list"][0]["level_list"][0]["rank_addr_list"][0]["addr"] = "bad"
-    with pytest.raises(ValueError):
-        _machine.classify_root(root, topo, 3)
-
-
-def test_card_without_rootinfo_uses_board_rule(monkeypatch):
-    monkeypatch.setattr(Path, "exists", lambda _: False)
-    monkeypatch.setattr(_machine, "physical_device", lambda: 3)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x6C)
-    result = _machine.select()
-    assert result["machine_type"] == "mesh_pcie" and result["board"] == 0x6C
-    with pytest.raises(RuntimeError, match="explicit rootinfo is missing"):
-        _machine.select(rootinfo_path="missing.json")
 
 
 @pytest.fixture

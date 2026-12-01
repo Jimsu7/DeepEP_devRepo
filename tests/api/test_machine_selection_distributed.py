@@ -24,6 +24,28 @@ def _selection_worker(rank, store, result_dir):
         _machine.detect = lambda _: {"machine_type": "global_clos", "source": "test"}
         assert _machine.select("auto", group)["machine_type"] == "global_clos"
         results.append("auto")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv("DEEPEP_LL_BACKEND", raising=False)
+            patch.setattr(
+                _machine,
+                "detect",
+                lambda _: {
+                    "machine_type": "mesh_clos",
+                    "source": "rootinfo",
+                    "physical_device": rank,
+                    "local_id": str(rank),
+                    "mesh_domain": [str(rank), str(rank + 2)],
+                },
+            )
+            choice = _machine.select("auto", group, ll_rdma_enabled=False)
+            assert "same declared Mesh domain" in choice["mesh_ht_layout_error"]
+            assert choice["ll_backend"] == "mte"
+            patch.setenv("DEEPEP_LL_BACKEND", "rdma" if rank else "mte")
+            with pytest.raises(ValueError, match="different Mesh LL backends"):
+                _machine.select("auto", group, ll_rdma_enabled=True)
+            with pytest.raises(RuntimeError, match="no RDMA LL support"):
+                _machine.select("auto", group, ll_rdma_enabled=False)
+        _machine.detect = lambda _: {"machine_type": "global_clos", "source": "test"}
         with pytest.raises(ValueError, match="different machine backends"):
             _machine.select("mesh_clos" if rank == 0 else "global_clos", group)
         results.append("mixed_rejected")
@@ -139,3 +161,64 @@ def test_real_mpi_communicator_selection():
 
     for kind in ("mesh_clos", "global_clos", "mesh_pcie"):
         assert _machine.select(kind, mpi.COMM_SELF)["machine_type"] == kind
+
+
+def test_mesh_ht_domains_are_host_local_and_rank_ordered():
+    from deep_ep import _machine
+
+    records = [
+        {
+            "host": host,
+            "selection": {"local_id": str(device), "physical_device": device, "mesh_domain": list(map(str, range(8)))},
+        }
+        for host in ("host-a", "host-b")
+        for device in range(8)
+    ]
+    assert _machine._mesh_ht_layout_error(records) is None
+    assert _machine._mesh_ht_layout_error(records[:2]) is None
+    assert "duplicate" in _machine._mesh_ht_layout_error([records[0], records[0]])
+    assert "cannot verify" in _machine._mesh_ht_layout_error([records[0], {"selection": {}}])
+    assert "rank 1" in _machine._mesh_ht_layout_error(
+        [{"selection": {}}, {"selection": {"mesh_ht_layout_error": "no complete Mesh domain"}}]
+    )
+    records[7], records[8] = records[8], records[7]
+    assert "same declared Mesh domain" in _machine._mesh_ht_layout_error(records)
+
+
+def test_store_group_uses_existing_control_plane(monkeypatch):
+    from deep_ep import _machine
+    from deep_ep._store import StoreGroup
+
+    group = StoreGroup(None, 0, 1, prefix="selection")
+    calls = []
+
+    def gather(record, stage):
+        calls.append(stage)
+        return [record]
+
+    monkeypatch.setattr(group, "all_gather", gather)
+    assert _machine.select("mesh_clos", group)["machine_type"] == "mesh_clos"
+    assert calls == ["machine selection"]
+
+
+def test_only_ht_dispatch_checks_mesh_rank_layout(monkeypatch):
+    from threading import Lock
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from deep_ep.backends.mesh_clos import elastic
+
+    runtime = SimpleNamespace(ensure_alive=lambda: None, capacity=8 << 30, notify_lock=Lock(), group=None)
+    buffer = SimpleNamespace(
+        _runtime=runtime,
+        num_max_tokens_per_rank=1,
+        machine_selection={"mesh_ht_layout_error": "incompatible Mesh HT rank order"},
+        _low_latency_plan=lambda *args: "LL plan",
+        _dispatch_low_latency=lambda *args: "LL submitted",
+    )
+    monkeypatch.setattr(elastic, "require_native", lambda _: object())
+    monkeypatch.setattr(elastic, "npu_api", lambda: object())
+    x = torch.zeros(1, 128)
+    assert elastic.ElasticBuffer.dispatch(buffer, x) == "LL submitted"
+    with pytest.raises(ValueError, match="incompatible Mesh HT rank order"):
+        elastic.ElasticBuffer.dispatch(buffer, x, num_max_tokens_per_rank=512)

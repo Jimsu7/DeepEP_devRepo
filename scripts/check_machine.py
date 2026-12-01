@@ -59,7 +59,14 @@ def main(argv=None):
         choices=("mesh_clos", "global_clos", "mesh_pcie"),
         help="Fail if auto-detection differs",
     )
-    parser.add_argument("--rootinfo", type=Path, help="Explicit rootinfo; missing/invalid files fail without fallback")
+    parser.add_argument(
+        "--rootinfo",
+        type=Path,
+        help=(
+            "Use only this RootInfo file and its driver graph. Without this option, a missing default "
+            "/etc/hccl_rootinfo.json or a default graph listing only edge endpoints triggers one bundled SHMEM SDK query."
+        ),
+    )
     parser.add_argument(
         "--implementation",
         choices=("installed", "source"),
@@ -91,7 +98,7 @@ def main(argv=None):
         selector, report["selector"] = load_selector(args.implementation)
         print(f"Selector: {report['selector']['path']}", flush=True)
         for physical in args.physical_devices:
-            print(f"Checking physical={physical} (DCMI query, if needed: 5s timeout)...", flush=True)
+            print(f"Checking physical={physical} (SDK probe up to 15s if needed)...", flush=True)
             record = {"physical_device": physical, "selection": None, "passed": False, "error": None}
             try:
                 selection = selector.detect_physical(physical, args.rootinfo)
@@ -99,8 +106,17 @@ def main(argv=None):
                 if args.expect is not None and selection["machine_type"] != args.expect:
                     raise ValueError(f"expected {args.expect}, detected {selection['machine_type']}")
                 record["passed"] = True
+                evidence = []
+                if "local_id" in selection:
+                    evidence.append(f"local_id={selection['local_id']}")
+                if "mesh_domain" in selection:
+                    evidence.append("mesh_domain=" + ",".join(selection["mesh_domain"]))
+                if "mesh_ht_layout_error" in selection:
+                    evidence.append(f"HT unavailable: {selection['mesh_ht_layout_error']}")
                 print(
-                    f"physical={physical} machine_type={selection['machine_type']} source={selection['source']} OK",
+                    f"physical={physical} machine_type={selection['machine_type']} source={selection['source']}",
+                    *evidence,
+                    "OK",
                     flush=True,
                 )
             except Exception as exc:
