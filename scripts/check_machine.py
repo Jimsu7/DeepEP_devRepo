@@ -62,7 +62,10 @@ def main(argv=None):
     parser.add_argument(
         "--rootinfo",
         type=Path,
-        help="Use this RootInfo file. By default check /etc/hccl_rootinfo.json, then query the bundled SHMEM SDK.",
+        help=(
+            "Use only this RootInfo file and its driver graph. Without this option, a missing default "
+            "/etc/hccl_rootinfo.json or inconclusive legacy topology triggers one bundled SHMEM SDK query."
+        ),
     )
     parser.add_argument(
         "--implementation",
@@ -95,7 +98,7 @@ def main(argv=None):
         selector, report["selector"] = load_selector(args.implementation)
         print(f"Selector: {report['selector']['path']}", flush=True)
         for physical in args.physical_devices:
-            print(f"Checking physical={physical} (SDK probe up to 15s, legacy DCMI query up to 5s)...", flush=True)
+            print(f"Checking physical={physical} (SDK probe up to 15s if needed)...", flush=True)
             record = {"physical_device": physical, "selection": None, "passed": False, "error": None}
             try:
                 selection = selector.detect_physical(physical, args.rootinfo)
@@ -104,8 +107,6 @@ def main(argv=None):
                     raise ValueError(f"expected {args.expect}, detected {selection['machine_type']}")
                 record["passed"] = True
                 evidence = []
-                if "board" in selection:
-                    evidence.append(f"board=0x{selection['board']:02x}")
                 if "local_id" in selection:
                     evidence.append(f"local_id={selection['local_id']}")
                 if "mesh_domain" in selection:

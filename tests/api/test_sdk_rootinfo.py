@@ -41,10 +41,9 @@ def test_invalid_sdk_response(fault):
 
 
 @pytest.mark.parametrize("failure", ["helper", "timeout", "invalid_json", "explicit_missing"])
-def test_probe_failures_do_not_fall_back_to_board(monkeypatch, tmp_path, failure):
+def test_probe_errors_reach_the_caller(monkeypatch, tmp_path, failure):
     missing = tmp_path / "missing.json"
     monkeypatch.setattr(_machine, "Path", lambda path: missing if path == "/etc/hccl_rootinfo.json" else Path(path))
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("failed probes cannot select by board"))
     monkeypatch.setattr(_machine, "__file__", str(tmp_path / "_machine.py"))
     (tmp_path / "_build_info.json").write_text("{}")
 
@@ -59,8 +58,10 @@ def test_probe_failures_do_not_fall_back_to_board(monkeypatch, tmp_path, failure
     with pytest.raises(
         (ValueError, RuntimeError, subprocess.TimeoutExpired),
         match="explicit rootinfo is missing|bad bundle|Expecting value|timed out",
-    ):
+    ) as error:
         _machine.detect_physical(0, missing if failure == "explicit_missing" else None)
+    if failure != "explicit_missing":
+        assert "specify machine_type" in str(error.value)
 
 
 def test_source_only_and_missing_wheel_bundle(monkeypatch, tmp_path):
@@ -77,8 +78,7 @@ def test_verified_sdk_supplies_asymmetric_mesh_rootinfo(monkeypatch, tmp_path):
     if sys.platform != "linux" or not cc:
         pytest.skip("a Linux C compiler is required for the SHMEM probe library")
 
-    # Simulate the product's partially active Mesh domain. Neither a rootinfo
-    # file nor a board query can help this invocation select the backend.
+    # Simulate a partially active Mesh domain on a deployment with no default RootInfo.
     root, topo = driver_v2_topology("mesh_clos")
     topo["edge_list"].pop(0)
     topo["edge_count"] -= 1
@@ -94,7 +94,6 @@ def test_verified_sdk_supplies_asymmetric_mesh_rootinfo(monkeypatch, tmp_path):
     monkeypatch.setattr(_machine, "__file__", str(package / "_machine.py"))
     missing = tmp_path / "missing.json"
     monkeypatch.setattr(_machine, "Path", lambda path: missing if path == "/etc/hccl_rootinfo.json" else Path(path))
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("SDK evidence needs no board rule"))
 
     # This real C ABI checks the buffer capacity and reports the length.
     # SDK log output on stdout must never contaminate the JSON.
@@ -126,13 +125,12 @@ def test_verified_sdk_supplies_asymmetric_mesh_rootinfo(monkeypatch, tmp_path):
     assert selection["machine_type"] == "mesh_clos"
     assert selection["rootinfo_sha256"] == hashlib.sha256(raw).hexdigest()
     assert selection["mesh_ht_layout_error"]
-    assert "board" not in selection
 
-    # A corrupt bundle is a hard failure. A verified older SDK without
-    # the C entry point is a supported absence and can use legacy rules.
+    # Report SDK corruption separately from an older SDK with no query API.
     shutil.copyfile(bundle / "libshmem_utils.so", bundle / "libshmem.so")
     with pytest.raises(RuntimeError, match="Bundled SHMEM checksum mismatch"):
         _machine.detect_physical(0)
     hashes["libshmem.so"] = hashes["libshmem_utils.so"]
     manifest.write_text(json.dumps({"shmem_runtime": hashes}))
-    assert _machine.sdk_rootinfo(0) is None
+    with pytest.raises(ValueError, match="machine_type"):
+        _machine.detect_physical(0)
