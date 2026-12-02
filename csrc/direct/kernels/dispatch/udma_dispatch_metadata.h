@@ -12,6 +12,17 @@
 
 namespace ascend_deepep::udma {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+// The same policy selects the completion lane count, metadata workers and payload sender.
+__aicore__ inline bool DispatchUsesTokenSchedule(const DispatchTilingData& td)
+{
+#ifdef DEEPEP_DIRECT_UDMA_TOKEN_SCHEDULE
+    (void)td;
+    return DEEPEP_DIRECT_UDMA_TOKEN_SCHEDULE != 0;
+#else
+    return td.udma_token_schedule != 0;
+#endif
+}
+
 template <class Resource>
 __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan, GM_ADDR workspace,
     const DispatchTilingData& td, uint32_t channel, uint32_t row, uint32_t count, uint32_t stride, uint32_t scratch_offset = 0)
@@ -170,7 +181,7 @@ __aicore__ inline void DispatchMetadata(
     bool copy_self = true, bool publish_metadata = true, uint32_t scratch_offset = 0)
 {
     const uint32_t first =
-        td.udma_token_schedule ? TokenWorkers(cores) : MetadataFirst(td.world_size, td.udma_peers_per_worker, cores, td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
+        DispatchUsesTokenSchedule(td) ? TokenWorkers(cores) : MetadataFirst(td.world_size, td.udma_peers_per_worker, cores, td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
     if (core < first)
         return;
     const uint32_t worker = core - first;

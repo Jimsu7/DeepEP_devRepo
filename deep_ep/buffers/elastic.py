@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
-    """Select Mesh+Clos, Global Clos or Mesh+PCIe while preserving the V2 interface."""
+    """Select the Mesh+Clos or Direct backend while preserving the V2 interface."""
 
     @staticmethod
     def get_buffer_size_hint(
@@ -34,7 +34,8 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
         require_native("ElasticBuffer.get_buffer_size_hint")
         from .._machine import select
 
-        if select(machine_type, rootinfo_path=rootinfo_path)["machine_type"] in ("global_clos", "mesh_pcie"):
+        selected = select(machine_type, rootinfo_path=rootinfo_path)["machine_type"]
+        if selected in ("global_clos", "mesh_pcie", "mesh_only"):
             from ..backends.direct.api import ElasticBuffer as DirectElasticBuffer
 
             if world_size is not None:

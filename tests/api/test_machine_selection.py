@@ -4,37 +4,30 @@ import copy
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from itertools import combinations
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from deep_ep import _machine
 from deep_ep._compat import keyword_aliases
 
 
-def topology(kind="clos"):
-    levels = [{"net_type": "CLOS", "rank_addr_list": [{"addr_type": "EID", "addr": "00" * 16, "ports": ["0/0"]}]}]
-    edges = [{"local_a": str(i), "local_a_ports": ["0/0"], "topo_type": "CLOS"} for i in range(16)]
-    if kind == "mesh_clos":
-        levels.append(dict(levels[0], net_type="MESH"))
-        edges.append({"local_a": "8", "local_b": "9", "local_a_ports": ["0/1"]})
-    root = {"rank_list": [{"device_id": 0, "local_id": 8, "level_list": levels}]}
-    return root, {"edge_list": edges}
-
-
 def test_clos_sixteen_does_not_assume_eight_card_servers():
-    root, topo = topology()
+    root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
     assert _machine.classify_root(root, topo, 0) == "global_clos"
-    assert _machine.classify_root(*topology("mesh_clos"), 0) == "mesh_and_clos"
+    assert _machine.classify_root(*driver_v2_topology("mesh_clos"), 0) == "mesh_clos"
     root["rank_list"][0]["level_list"][0]["net_type"] = "TOPO_FILE_DESC"
     assert _machine.classify_root(root, topo, 0) == "global_clos"
 
 
 @pytest.mark.parametrize("fault", ["device", "duplicate", "empty", "eid", "mismatch", "pcie"])
 def test_incomplete_or_ambiguous_evidence_is_rejected(fault):
-    root, topo = topology()
+    root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
     rank = root["rank_list"][0]
     if fault == "device":
         rank["device_id"] = 4
@@ -114,78 +107,223 @@ def test_unrelated_allgather_object_is_rejected(monkeypatch):
     assert "mpi4py.MPI" not in sys.modules
 
 
-def test_driver_timeout_is_not_retried(monkeypatch):
-    calls = []
-
-    def run(*args, **kwargs):
-        calls.append(kwargs)
-        raise subprocess.TimeoutExpired(args[0], 5)
-
-    monkeypatch.setattr(_machine.subprocess, "run", run)
-    with pytest.raises(subprocess.TimeoutExpired):
-        _machine.board_id(0)
-    assert len(calls) == 1 and calls[0]["timeout"] == 5
-
-
-def test_explicit_missing_rootinfo_does_not_use_known_board(monkeypatch, tmp_path):
-    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x46)
-    # Explicit absent files are errors, never silently replaced by board guesses.
-    with pytest.raises(RuntimeError, match="explicit rootinfo"):
-        _machine.select("auto", rootinfo_path=tmp_path / "absent")
-
-
 @pytest.fixture
 def default_rootinfo(monkeypatch, tmp_path):
     path = tmp_path / "hccl_rootinfo.json"
     monkeypatch.setattr(_machine, "Path", lambda value: path if value == "/etc/hccl_rootinfo.json" else Path(value))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: pytest.fail("unexpected SDK probe"))
     return path
 
 
+def write_legacy_default(path, kind, *, partial=False):
+    root, topo = driver_v2_topology(kind)
+    edges = [
+        {k: v for k, v in edge.items() if k in {"local_a", "local_b", "local_a_ports", "local_b_ports", "topo_type"}}
+        for edge in topo["edge_list"]
+    ]
+    if partial:
+        edges.pop(0)
+    graph = path.parent / "legacy_driver.json"
+    graph.write_text(json.dumps({"edge_list": edges}), encoding="utf-8")
+    root["topo_file_path"] = str(graph)
+    path.write_text(json.dumps(root), encoding="utf-8")
+    return root
+
+
+def sdk_response(directory, kind, *, physical=0, nodes=None):
+    root, topo = driver_v2_topology(kind, nodes=nodes)
+    root["rank_list"][0]["device_id"] = physical
+    graph = directory / "sdk_driver.json"
+    graph.write_text(json.dumps(topo), encoding="utf-8")
+    root["topo_file_path"] = str(graph)
+    return root, "sdk-root-hash"
+
+
+def test_missing_default_and_sdk_requires_explicit_selection(monkeypatch, default_rootinfo):
+    query = Mock(return_value=None)
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    with pytest.raises(ValueError, match="machine_type"):
+        _machine.detect_physical(13)
+    query.assert_called_once_with(13)
+
+
 @pytest.mark.parametrize(
-    "board,expected",
-    [(0x03, "mesh_clos"), (0x07, "mesh_clos"), (0x46, "global_clos"), (0x48, "global_clos"), (0x6C, "mesh_pcie")],
+    "legacy,partial,actual",
+    [
+        ("global_clos", False, "global_clos"),
+        ("mesh_clos", False, "mesh_clos"),
+        ("mesh_pcie", False, "mesh_pcie"),
+        ("mesh_pcie", True, "mesh_pcie"),
+        ("mesh_pcie", False, "mesh_clos"),  # The same four Mesh peers also have an independent Clos fabric.
+    ],
 )
-def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo, board, expected):
-    queries = []
-    monkeypatch.setattr(_machine, "board_id", lambda physical: queries.append(physical) or board)
-    assert _machine.detect_physical(13) == {
-        "machine_type": expected,
-        "source": "dcmi_board_rule",
-        "physical_device": 13,
-        "board": board,
-    }
-    assert queries == [13]
+def test_weak_default_uses_sdk_evidence(monkeypatch, default_rootinfo, legacy, partial, actual):
+    write_legacy_default(default_rootinfo, legacy, partial=partial)
+    nodes = [2, 5, 9, 14] if legacy == "mesh_pcie" else None
+    query = Mock(return_value=sdk_response(default_rootinfo.parent, actual, nodes=nodes))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"], result["rootinfo_sha256"]) == (
+        actual,
+        "shmem_sdk",
+        "sdk-root-hash",
+    )
+    assert result["local_id"] == "9"
+    assert ("mesh_domain" in result) == (actual != "global_clos")
+    query.assert_called_once_with(0)
 
 
-@pytest.mark.parametrize("board", [0x44, 0x2D, 0xFF])
-def test_missing_default_rootinfo_rejects_unsupported_board(monkeypatch, default_rootinfo, board):
-    monkeypatch.setattr(_machine, "board_id", lambda _: board)
-    with pytest.raises(ValueError, match="no validated rule"):
+@pytest.mark.parametrize("edges", [[], [{"local_a": 9, "local_a_ports": ["d2h"], "topo_type": "CLOS"}]])
+def test_default_legacy_graph_without_npu_links_can_use_sdk(monkeypatch, default_rootinfo, edges):
+    root, _ = driver_v2_topology("mesh_clos")
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, {"edge_list": edges}).read_bytes())
+    query = Mock(return_value=sdk_response(default_rootinfo.parent, "mesh_clos"))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("mesh_clos", "shmem_sdk")
+    query.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize(
+    "fault", ["unavailable", "still_weak", "different_fabric", "different_chip", "different_local_id"]
+)
+def test_weak_default_rejects_unresolved_or_conflicting_sdk(monkeypatch, default_rootinfo, fault):
+    old = write_legacy_default(default_rootinfo, "mesh_clos")
+    if fault == "unavailable":
+        data = None
+    elif fault == "still_weak":
+        data = (old, "old-root-hash")
+    else:
+        kind = "global_clos" if fault == "different_fabric" else "mesh_clos"
+        data = sdk_response(default_rootinfo.parent, kind, physical=1 if fault == "different_chip" else 0)
+        if fault == "different_local_id":
+            old["rank_list"][0]["local_id"] = 2
+            default_rootinfo.write_text(json.dumps(old), encoding="utf-8")
+    query = Mock(return_value=data)
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    with pytest.raises(ValueError, match="specify machine_type"):
+        _machine.detect_physical(0)
+    query.assert_called_once_with(0)
+
+
+def test_explicit_weak_rootinfo_never_queries_sdk(default_rootinfo):
+    write_legacy_default(default_rootinfo, "mesh_clos")
+    with pytest.raises(ValueError, match="machine_type"):
+        _machine.detect_physical(0, default_rootinfo)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_version_labels_do_not_change_incomplete_graph_policy(monkeypatch, default_rootinfo, explicit):
+    root, _ = driver_v2_topology("global_clos")
+    root["version"] = "2.1"
+    graph = {"version": "2.0", "edge_list": [{"local_a": 9, "local_a_ports": ["1/0"], "topo_type": "CLOS"}]}
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, graph).read_bytes())
+    if explicit:
+        with pytest.raises(ValueError, match="machine_type"):
+            _machine.detect_physical(0, default_rootinfo)
+        return
+
+    sdk_root, sdk_graph = driver_v2_topology("global_clos")
+    del sdk_root["version"]
+    sdk_graph["version"] = "2.1"
+    sdk_dir = default_rootinfo.parent / "sdk"
+    sdk_dir.mkdir()
+    write_topology(sdk_dir, sdk_root, sdk_graph)
+    query = Mock(return_value=(sdk_root, "sdk-root-hash"))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("global_clos", "shmem_sdk")
+    assert (result["rootinfo_version"], result["topology_version"]) == (None, "2.1")
+    query.assert_called_once_with(0)
+
+
+def test_sdk_must_preserve_known_mesh_neighbors(monkeypatch, default_rootinfo):
+    write_legacy_default(default_rootinfo, "mesh_pcie")
+    root, digest = sdk_response(default_rootinfo.parent, "mesh_pcie")
+    graph = Path(root["topo_file_path"])
+    topo = json.loads(graph.read_text(encoding="utf-8"))
+    # Both sources describe four mutually connected peers, including the same local NPU.
+    # The SDK points one of its three peer links at a different NPU.
+    for peer in topo["peer_list"]:
+        if peer["local_id"] == 14:
+            peer["local_id"] = 23
+    for edge in topo["edge_list"]:
+        for end in ("local_a", "local_b"):
+            if edge.get(end) == 14:
+                edge[end] = 23
+    graph.write_text(json.dumps(topo), encoding="utf-8")
+    assert _machine.classify_root(root, topo, 0) == "mesh_pcie"
+    query = Mock(return_value=(root, digest))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    with pytest.raises(ValueError, match="machine_type"):
+        _machine.detect_physical(0)
+    query.assert_called_once_with(0)
+
+
+def test_ubx_selects_mesh_family_without_changing_ll_communication(monkeypatch, default_rootinfo):
+    from deep_ep import ElasticBuffer
+
+    monkeypatch.delenv("DEEPEP_LL_BACKEND", raising=False)
+    monkeypatch.setattr(sys.modules[ElasticBuffer.__module__], "require_native", lambda _: None)
+    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
+    root, topo = driver_v2_topology("mesh_clos")
+    topo["edge_list"].pop(0)
+    topo["edge_count"] -= 1
+    graph = default_rootinfo.parent / "topology.json"
+    graph.write_text(json.dumps(topo), encoding="utf-8")
+    root["topo_file_path"] = str(graph)
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda physical: (root, "sdk-root-hash"))
+    calls = []
+    monkeypatch.setattr(ElasticBuffer.__base__, "__init__", lambda self, group, **opts: calls.append(opts))
+    instance = ElasticBuffer(None)
+    assert instance.machine_type == "mesh_clos" and calls == [{}]
+    assert instance.machine_selection["source"] == "shmem_sdk"
+    assert instance.machine_selection["mesh_ht_layout_error"]
+    assert "DEEPEP_LL_BACKEND" not in os.environ
+
+
+def test_valid_v2_default_never_queries_sdk(default_rootinfo):
+    source = write_clos_files(default_rootinfo.parent)
+    default_rootinfo.write_bytes(source.read_bytes())
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("global_clos", "rootinfo")
+
+
+@pytest.mark.parametrize("root_version,graph_version", [(None, None), ("2.1", "2.0"), ("2.0", "2.1")])
+def test_complete_default_graph_selected_independently_of_version(default_rootinfo, root_version, graph_version):
+    root, graph = driver_v2_topology("mesh_pcie")
+    for document, label in ((root, root_version), (graph, graph_version)):
+        if label is None:
+            del document["version"]
+        else:
+            document["version"] = label
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, graph).read_bytes())
+    result = _machine.detect_physical(0)
+    assert (result["machine_type"], result["source"]) == ("mesh_pcie", "rootinfo")
+    assert (result["rootinfo_version"], result["topology_version"]) == (root_version, graph_version)
+
+
+@pytest.mark.parametrize("fault", ["invalid_json", "conflicting_declarations"])
+def test_invalid_v2_default_never_queries_sdk(default_rootinfo, fault):
+    if fault == "invalid_json":
+        default_rootinfo.write_bytes(b"invalid JSON")
+    else:
+        root, topo = driver_v2_topology("global_clos", nodes=list(range(16)))
+        root["rank_list"][0]["level_list"][0]["net_type"] = "MESH"
+        default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, root, topo).read_bytes())
+    with pytest.raises(ValueError):
         _machine.detect_physical(0)
 
 
-@pytest.mark.parametrize("invalid", [False, True])
-def test_existing_default_rootinfo_never_falls_back_to_board(monkeypatch, default_rootinfo, invalid):
-    source = write_clos_files(default_rootinfo.parent)
-    default_rootinfo.write_bytes(b"invalid JSON" if invalid else source.read_bytes())
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("file must take precedence"))
-    if invalid:
-        with pytest.raises(json.JSONDecodeError):
-            _machine.detect_physical(0)
-    else:
-        assert _machine.detect_physical(0)["source"] == "rootinfo"
-
-
 @pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
-@pytest.mark.parametrize("board", [0x46, 0x48])
-def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_rootinfo, api, board):
+def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_rootinfo, api):
     import deep_ep
 
     entry = getattr(deep_ep, api)
     monkeypatch.setattr(sys.modules[entry.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "physical_device", lambda: 13)
-    monkeypatch.setattr(_machine, "board_id", lambda _: board)
+    query = Mock(return_value=sdk_response(default_rootinfo.parent, "global_clos", physical=13))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
     calls = []
 
     class Backend:
@@ -195,8 +333,8 @@ def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_roo
     monkeypatch.setitem(sys.modules, "deep_ep.backends.global_clos", SimpleNamespace(buffer_class=lambda _: Backend))
     instance = entry(None)
     assert instance.machine_type == "global_clos"
-    assert instance.machine_selection["source"] == "dcmi_board_rule"
-    assert instance.machine_selection["board"] == board
+    assert instance.machine_selection["source"] == "shmem_sdk"
+    query.assert_called_once_with(13)
     assert calls == [((None,), {"transport": "udma"})]
 
 
@@ -268,7 +406,7 @@ def test_runtime_detection_delegates_to_physical_probe(monkeypatch):
 
 @pytest.mark.parametrize("physical", [-1, 2**32, True, "0", None])
 def test_physical_probe_rejects_invalid_ids_before_queries(monkeypatch, physical):
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected driver query"))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: pytest.fail("unexpected SDK probe"))
     with pytest.raises(ValueError, match="physical device"):
         _machine.detect_physical(physical)
 
@@ -281,13 +419,302 @@ def machine_script():
     return module
 
 
-def write_clos_files(tmp_path):
-    root, topo = topology()
+def write_topology(tmp_path, root, topo):
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo), encoding="utf-8")
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root), encoding="utf-8")
     return root_path
+
+
+def write_clos_files(tmp_path):
+    return write_topology(tmp_path, *driver_v2_topology("global_clos"))
+
+
+def driver_v2_topology(kind, *, nodes=None, local_id=9):
+    # The current node can occur on either side of a link.
+    if nodes is None:
+        nodes = [2, 5, 9, 14] if kind == "mesh_pcie" else [2, 5, 9, 14, 16, 18, 22, 29]
+    mesh, clos = kind != "global_clos", kind != "mesh_pcie"
+    edges = []
+    ports = set()
+    if mesh:
+        for a, b in combinations(nodes, 2):
+            a_ports, b_ports = [f"0/{b}"], [f"0/{a}"]
+            edges.append(
+                dict(
+                    position="DEVICE",
+                    link_type="PEER2PEER",
+                    topo_type="1DMESH",
+                    protocols=["UB_CTP", "UB_MEM"],
+                    local_a=a,
+                    local_a_ports=a_ports,
+                    local_b=b,
+                    local_b_ports=b_ports,
+                )
+            )
+            if local_id in (a, b):
+                ports.update(a_ports if a == local_id else b_ports)
+    for node in nodes:
+        egress = dict(link_type="PEER2NET", topo_type="CLOS", local_a=node)
+        edges.append(dict(egress, position="DEVICE", protocols=["PCIE"], local_a_ports=["d2h"]))
+        edges.append(dict(egress, position="HOST", protocols=["ROCE"], local_a_ports=["d2h"]))
+        if clos:
+            edges.append(dict(egress, position="DEVICE", protocols=["UB_CTP"], local_a_ports=["1/0"]))
+    if clos:
+        ports.add("1/0")
+    for edge in edges:
+        edge.update(net_layer=0, topo_instance_id=0)
+    topo = {
+        "version": "2.0",
+        "peer_count": len(nodes),
+        "peer_list": [{"local_id": node} for node in nodes],
+        "edge_count": len(edges),
+        "edge_list": edges,
+    }
+    endpoints = [
+        {"ports": [port], "addr_type": "EID", "addr": f"{i:032x}", "plane_id": "plane_0"}
+        for i, port in enumerate(sorted(ports), 1)
+    ]
+    level = {"net_layer": 0, "net_instance_id": "unknown", "net_type": "TOPO_FILE_DESC", "rank_addr_list": endpoints}
+    rank = {"device_id": 0, "local_id": local_id, "level_list": [level]}
+    root = {"version": "2.0", "rank_count": 1, "rank_list": [rank]}
+    return root, topo
+
+
+def ub_scaleout_topology(*, full_mesh=False):
+    # SDK layer layout: per-server Mesh and a separate superpod Clos, or a
+    # Mesh shared by two servers. Both may advertise a cluster-wide UBoE IP.
+    local_id = 11 if full_mesh else 3
+    root, topo = driver_v2_topology("mesh_clos", nodes=range(16 if full_mesh else 8), local_id=local_id)
+    rank = root["rank_list"][0]
+    rank["device_id"] = 3
+    levels = rank["level_list"]
+    mesh = levels[0]
+    mesh["net_instance_id"] = "sp_42" if full_mesh else "sp_42_srv_0"
+    endpoints = mesh["rank_addr_list"]
+    clos_eid = next(item for item in endpoints if item["ports"] == ["1/0"])
+    endpoints.remove(clos_eid)
+    if not full_mesh:
+        clos_eid["plane_id"] = "plane_clos_1"
+        levels.append(dict(net_layer=1, net_type="CLOS", net_instance_id="sp_42", rank_addr_list=[clos_eid]))
+    ip = dict(addr_type="IPV4", addr="192.0.2.1", plane_id="plane_uboe", ports=["1/8"])
+    levels.append(dict(net_layer=2, net_type="CLOS", net_instance_id="cluster", rank_addr_list=[ip]))
+
+    edges = []
+    for edge in topo["edge_list"]:
+        if edge["link_type"] == "PEER2PEER" or edge["position"] == "HOST":
+            edges.append(edge)
+        elif not full_mesh and edge["protocols"] == ["UB_CTP"]:
+            edges.append(dict(edge, net_layer=1))
+            # The scale-out port in the driver need not be the SDK's IP port.
+            edges.append(dict(edge, net_layer=2, topo_type="", protocols=["UB_TP"], local_a_ports=["0/8"]))
+    topo.update(edge_count=len(edges), edge_list=edges)
+    return root, topo
+
+
+@pytest.mark.parametrize("addr_type,addr", [("IPV4", "192.0.2.1"), ("IPV6", "2001:db8::1")])
+def test_uboe_keeps_independent_mesh_and_ub_clos_evidence(tmp_path, addr_type, addr):
+    root, topo = ub_scaleout_topology()
+    levels = root["rank_list"][0]["level_list"]
+    levels[-1]["rank_addr_list"][0].update(addr_type=addr_type, addr=addr)
+    result = _machine.detect_physical(3, write_topology(tmp_path, root, topo))
+    assert (result["machine_type"], result["source"]) == ("mesh_clos", "rootinfo")
+    del levels[1]  # The scale-out IP cannot stand in for the missing Clos EID.
+    with pytest.raises(ValueError):
+        _machine.classify_root(root, topo, 3)
+
+
+@pytest.mark.parametrize("changed", [{"addr": "invalid"}, {"addr_type": "IPV6"}, {"plane_id": "unrelated"}])
+def test_invalid_uboe_endpoint_is_rejected(changed):
+    root, topo = ub_scaleout_topology()
+    root["rank_list"][0]["level_list"][-1]["rank_addr_list"][0].update(changed)
+    with pytest.raises(ValueError):
+        _machine.classify_root(root, topo, 3)
+
+
+@pytest.mark.parametrize("full_mesh,conflict", [(False, False), (True, False), (True, True)])
+def test_uboe_can_supplement_a_default_graph(monkeypatch, default_rootinfo, full_mesh, conflict):
+    root, topo = ub_scaleout_topology(full_mesh=full_mesh)
+    local_id = root["rank_list"][0]["local_id"]
+    simple = {"edge_list": [dict(local_a=local_id, local_b=5, local_a_ports=["0/5"], topo_type="1DMESH")]}
+    if conflict:
+        simple["edge_list"].append(dict(local_a=local_id, local_a_ports=["1/0"], topo_type="CLOS"))
+    default_rootinfo.write_bytes(write_topology(default_rootinfo.parent, copy.deepcopy(root), simple).read_bytes())
+    sdk_dir = default_rootinfo.parent / "sdk"
+    sdk_dir.mkdir()
+    write_topology(sdk_dir, root, topo)
+    query = Mock(return_value=(root, "sdk-root-hash"))
+    monkeypatch.setattr(_machine, "sdk_rootinfo", query)
+    if conflict:
+        with pytest.raises(ValueError, match="disagree"):
+            _machine.detect_physical(3)
+    else:
+        result = _machine.detect_physical(3)
+        assert (result["machine_type"], result["source"]) == ("mesh_only" if full_mesh else "mesh_clos", "shmem_sdk")
+    query.assert_called_once_with(3)
+
+
+def test_shared_mesh_reports_only_active_memory_peers(tmp_path):
+    root, topo = ub_scaleout_topology(full_mesh=True)
+    mesh_eids = root["rank_list"][0]["level_list"][0]["rank_addr_list"]
+    mesh_eids.remove(next(eid for eid in mesh_eids if eid["ports"] == ["0/1"]))
+    for edge in topo["edge_list"]:
+        if {edge["local_a"], edge.get("local_b")} == {2, 11}:
+            edge["protocols"] = ["UB_CTP"]
+    result = _machine.detect_physical(3, write_topology(tmp_path, root, topo))
+    assert (result["machine_type"], result["source"], result["local_id"]) == ("mesh_only", "rootinfo", "11")
+    assert set(result["mte_peers"]) == {str(i) for i in range(16) if i not in (1, 2, 11)}
+
+
+def test_shared_mesh_without_memory_peers_is_rejected():
+    root, topo = ub_scaleout_topology(full_mesh=True)
+    for edge in topo["edge_list"]:
+        if edge["link_type"] == "PEER2PEER":
+            edge["protocols"] = ["UB_CTP"]
+    with pytest.raises(ValueError):
+        _machine.classify_root(root, topo, 3)
+
+
+@pytest.mark.parametrize("instance", [None, "", " Unknown "])
+def test_shared_mesh_requires_a_known_instance(instance):
+    root, topo = ub_scaleout_topology(full_mesh=True)
+    root["rank_list"][0]["level_list"][0]["net_instance_id"] = instance
+    with pytest.raises(ValueError):
+        _machine.classify_root(root, topo, 3)
+
+
+def test_without_uboe_address_mesh_peers_are_still_usable():
+    root, topo = ub_scaleout_topology(full_mesh=True)
+    root["rank_list"][0]["level_list"].pop()  # SDK omits an unconfigured scale-out layer.
+    assert _machine.classify_root(root, topo, 3) == "mesh_only"
+
+
+@pytest.mark.parametrize("kind", ["mesh_pcie", "mesh_clos", "global_clos"])
+def test_driver_v2_topology_selects_from_file(tmp_path, kind):
+    root_path = write_topology(tmp_path, *driver_v2_topology(kind))
+    selection = _machine.detect_physical(0, root_path)
+    assert selection["machine_type"] == kind and selection["source"] == "rootinfo"
+
+
+@pytest.mark.parametrize("fault", ["asymmetric_mesh", "inactive_mesh_port"])
+def test_active_mesh_and_clos_on_asymmetric_graph_selects_without_ht(tmp_path, fault):
+    root, topo = driver_v2_topology("mesh_clos")
+    if fault == "asymmetric_mesh":
+        # The inventory is complete, but two peers other than this rank have no direct link.
+        topo["edge_list"].pop(0)
+        topo["edge_count"] -= 1
+    else:
+        # This card has an unused mesh link; all advertised active EIDs still map to real ports.
+        level = root["rank_list"][0]["level_list"][0]
+        level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["0/2"]]
+    # Real UBX SHMEM can append an XML-derived host RoCE endpoint alongside the UB descriptors.
+    root["rank_list"][0]["level_list"].append(
+        {
+            "net_layer": 3,
+            "net_type": "CLOS",
+            "rank_addr_list": [{"addr_type": "IPV4", "addr": "192.0.2.3", "ports": ["d2h"]}],
+        }
+    )
+    root_path = write_topology(tmp_path, root, topo)
+    result = _machine.detect_physical(0, root_path)
+    assert result["machine_type"] == "mesh_clos"
+    assert result["mesh_ht_layout_error"] and "mesh_domain" not in result
+
+
+def test_ubx_compatibility_requires_an_active_npu_clos_endpoint(tmp_path):
+    root, topo = driver_v2_topology("mesh_clos")
+    level = root["rank_list"][0]["level_list"][0]
+    # Host RoCE and PCIe egress edges remain in the driver graph.
+    level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["1/0"]]
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0, write_topology(tmp_path, root, topo))
+
+
+@pytest.mark.parametrize("explicit_fabrics", [False, True])
+def test_overlapping_mesh_and_clos_ports_need_independent_endpoint_evidence(tmp_path, explicit_fabrics):
+    root, topo = driver_v2_topology("mesh_clos")
+    for edge in topo["edge_list"]:
+        if edge["local_a"] == 9 and edge["local_a_ports"] == ["1/0"]:
+            edge["local_a_ports"] = ["0/2"]  # Already used by a Mesh edge at this device.
+    levels = root["rank_list"][0]["level_list"]
+    level = levels[0]
+    level["rank_addr_list"] = [endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] != ["1/0"]]
+    if explicit_fabrics:
+        level["net_type"] = "MESH"
+        levels.append(
+            {
+                "net_layer": 0,
+                "net_type": "CLOS",
+                "rank_addr_list": [
+                    {"addr_type": "EID", "addr": "ab" * 16, "ports": ["0/2"], "plane_id": "plane_clos_0"}
+                ],
+            }
+        )
+    root_path = write_topology(tmp_path, root, topo)
+    if explicit_fabrics:
+        assert _machine.detect_physical(0, root_path)["machine_type"] == "mesh_clos"
+    else:
+        with pytest.raises(ValueError):
+            _machine.detect_physical(0, root_path)
+
+
+def test_one_descriptor_eid_cannot_prove_both_fabrics(tmp_path):
+    root, topo = driver_v2_topology("mesh_clos")
+    level = root["rank_list"][0]["level_list"][0]
+    # SHMEM classifies the complete port list of each endpoint. This EID cannot
+    # stand in for separate Mesh and Clos endpoints, even with disjoint port names.
+    clos_endpoint = next(endpoint for endpoint in level["rank_addr_list"] if endpoint["ports"] == ["1/0"])
+    clos_endpoint["ports"].append("0/2")
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0, write_topology(tmp_path, root, topo))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "count",
+        "missing_edge_count",
+        "one_mesh_link_missing",
+        "pcie_evidence_missing",
+        "device_roce",
+        "no_peer_memory",
+        "unbound_eid",
+        "net_type",
+    ],
+)
+def test_partial_or_conflicting_driver_v2_default_never_queries_sdk(default_rootinfo, fault):
+    root, topo = driver_v2_topology("mesh_pcie")
+    if fault == "count":
+        topo["version"] = "2.1"
+        topo["edge_count"] += 1
+    elif fault == "missing_edge_count":
+        del topo["version"]
+        del topo["edge_count"]
+    elif fault == "one_mesh_link_missing":
+        topo["edge_list"].pop(0)
+        topo["edge_count"] -= 1
+    elif fault == "pcie_evidence_missing":
+        topo["edge_list"] = [edge for edge in topo["edge_list"] if "PCIE" not in edge["protocols"]]
+        topo["edge_count"] = len(topo["edge_list"])
+    elif fault == "device_roce":
+        for edge in topo["edge_list"]:
+            if edge["position"] == "HOST":
+                edge["position"] = "DEVICE"
+    elif fault == "no_peer_memory":
+        for edge in topo["edge_list"]:
+            if edge["link_type"] == "PEER2PEER":
+                edge["protocols"].remove("UB_MEM")
+    elif fault == "unbound_eid":
+        # Globally valid port string, occurring only on the opposite ends of this card's edges.
+        for endpoint in root["rank_list"][0]["level_list"][0]["rank_addr_list"]:
+            endpoint["ports"] = ["0/9"]
+    else:
+        root["rank_list"][0]["level_list"][0]["net_type"] = "CLOS"
+    source = write_topology(default_rootinfo.parent, root, topo)
+    default_rootinfo.write_bytes(source.read_bytes())
+    with pytest.raises(ValueError):
+        _machine.detect_physical(0)
 
 
 @pytest.mark.parametrize("expected,code", [("global_clos", 0), ("mesh_clos", 1), ("mesh_pcie", 1)])

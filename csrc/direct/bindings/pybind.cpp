@@ -10,6 +10,7 @@
 #include <torch/extension.h>
 
 #include "common/types.h"
+#include "jit/runtime.hpp"
 #include "runtime/shmem_instance.h"
 #include "ops/dispatch_host_timing.h"
 #include "ops/dispatch_device_timing.h"
@@ -19,6 +20,19 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    m.attr("direct_jit_abi") = 4;
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+    m.attr("shmem_dynamic_meta") = true;
+#else
+    m.attr("shmem_dynamic_meta") = false;
+#endif
+    m.attr("direct_jit_types_sha256") = DEEPEP_DIRECT_TYPES_SHA256;
+    m.def("init_direct_jit", &ascend_deepep::direct_jit::initialize,
+          pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("prepare_direct_jit", &ascend_deepep::direct_jit::prepare, pybind11::arg("transport"),
+          pybind11::arg("token_schedule") = false, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("direct_jit_prepared_entries", &ascend_deepep::direct_jit::prepared_entries,
+          pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("get_shmem_unique_id", &GetShmemUniqueId);
     m.def("get_shmem_bootstrap", &GetShmemBootstrap);
     m.attr("fused_layout_notify_version") = 2;

@@ -30,8 +30,9 @@ def run_host(code, *, dtypes=True):
 
 def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity():
     run_host("""
-        from deep_ep.backends.direct import buffer
-        keys, uids = [], []
+        from deep_ep.backends.direct import buffer, _jit
+        keys, uids, prepared = [], [], []
+        _jit.prepare = lambda native, transport, schedule: prepared.append((transport, schedule))
         def state(key):
             keys.append(key)
             return len(keys) - 1, []
@@ -46,6 +47,7 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
         second = buffer._prepare_shmem_bootstrap(group, None, 0, 2, 128 << 20, 'udma', False, None, 129)
         assert first[0] != second[0] and first[1] == second[1]
         assert keys[0] == keys[1] and len(uids) == 2
+        assert prepared == [("udma", "peer"), ("udma", "peer")]
     """)
 
 
@@ -57,11 +59,16 @@ def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid
             raise AssertionError('must reject before opening a UID listener')
         buffer.load_native_module = lambda: SimpleNamespace(
             get_shmem_bootstrap=lambda key: (1, []), get_shmem_unique_id=forbidden)
-        buffer._bootstrap_all_gather = lambda group, comm, size, value: [value, (value[0], {peer_state}, [])]
+        def gather(group, comm, size, value):
+            if value is None:  # Both ranks loaded their native module.
+                return [None, None]
+            return [value, (value[0], {peer_state}, [])]
+        buffer._bootstrap_all_gather = gather
         try:
             buffer._prepare_shmem_bootstrap(object(), None, 0, 2, 64 << 20, 'udma', False, None)
-        except RuntimeError:
-            pass
+        except RuntimeError as error:
+            expected = 'different group or configuration' if {peer_state} < 0 else 'next Buffer instance ID'
+            assert expected in str(error), str(error)
         else:
             raise AssertionError('rank disagreement accepted')
     """)
@@ -1083,6 +1090,8 @@ def test_fused_layout_rank_disagreement_rejected_before_initialization():
         from deep_ep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
+            if value is None:  # Both ranks completed the native load preflight.
+                return [None, None]
             options, state, uid = value
             peer = options[:-2] + (not options[-2], options[-1])
             return [value, (peer, state, uid)]
@@ -1155,6 +1164,8 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
         from deep_ep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
+            if value is None:  # Both ranks completed the native load preflight.
+                return [None, None]
             options, state, uid = value
             peer = options[:-1] + (options[-1] + 1,)
             return [value, (peer, state, uid)]

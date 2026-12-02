@@ -40,48 +40,16 @@ def card_topology():
     return root, {"edge_list": edges}
 
 
-def test_card_rootinfo_and_board_detection(monkeypatch, tmp_path):
+def test_explicit_legacy_card_graph_requires_transport_evidence(monkeypatch, tmp_path):
     root, topo = card_topology()
-    assert _machine.classify_root(root, topo, 3) == "mesh4"
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo))
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root))
     monkeypatch.setattr(_machine, "physical_device", lambda: 3)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x6C)
-    result = _machine.detect(root_path)
-    assert result["machine_type"] == "mesh_pcie"
-    assert result["source"] == "rootinfo" and result["physical_device"] == 3
-    monkeypatch.setattr(_machine, "board_id", lambda _: 3)
-    with pytest.raises(ValueError, match="requires MESH_PCIE"):
+    monkeypatch.setattr(_machine, "sdk_rootinfo", lambda _: pytest.fail("explicit file must be authoritative"))
+    with pytest.raises(ValueError, match="machine_type"):
         _machine.detect(root_path)
-
-
-@pytest.mark.parametrize("fault", ["missing_edge", "extra_peer", "host_only", "invalid_eid"])
-def test_card_incomplete_topology_is_rejected(fault):
-    root, topo = card_topology()
-    if fault == "missing_edge":
-        topo["edge_list"].pop(0)
-    elif fault == "extra_peer":
-        edge = copy.deepcopy(topo["edge_list"][0])
-        edge["local_b"] = "22"
-        topo["edge_list"].append(edge)
-    elif fault == "host_only":
-        root["rank_list"][0]["level_list"].pop(0)
-    else:
-        root["rank_list"][0]["level_list"][0]["rank_addr_list"][0]["addr"] = "bad"
-    with pytest.raises(ValueError):
-        _machine.classify_root(root, topo, 3)
-
-
-def test_card_without_rootinfo_uses_board_rule(monkeypatch):
-    monkeypatch.setattr(Path, "exists", lambda _: False)
-    monkeypatch.setattr(_machine, "physical_device", lambda: 3)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x6C)
-    result = _machine.select()
-    assert result["machine_type"] == "mesh_pcie" and result["board"] == 0x6C
-    with pytest.raises(RuntimeError, match="explicit rootinfo is missing"):
-        _machine.select(rootinfo_path="missing.json")
 
 
 @pytest.fixture
@@ -131,9 +99,68 @@ def test_card_requires_same_host_and_group(card, monkeypatch):
         card.prepare(object(), {})
 
 
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ({}, None),
+        ({"host": "other-os"}, "same host"),
+        ({"mesh_instance": "second-mesh"}, "same driver topology and Mesh instance"),
+        ({"topology_sha256": "b" * 64}, "same driver topology and Mesh instance"),
+        ({"physical_device": 2}, "duplicate physical devices or local IDs"),
+        ({"local_id": "9"}, "duplicate physical devices or local IDs"),
+        ({"mte_peers": ["5"]}, "rank 1 has no active UB_MEM link to local IDs"),
+        ({"mte_peer_edges": {"5": [7], "9": [99]}}, "no common active UB_MEM edge"),
+    ],
+)
+def test_mesh_only_preflight_checks_all_directed_peer_links(card, monkeypatch, change, expected):
+    selection = {
+        "machine_type": "mesh_only",
+        "physical_device": 0,
+        "local_id": "5",
+        "mte_peers": ["9", "14", "27"],
+        "mte_peer_edges": {"9": [3], "14": [6, 7], "27": [10]},
+        "mesh_instance": "sp_4",
+        "topology_sha256": "a" * 64,
+    }
+
+    def gather(_, record):
+        peer = copy.deepcopy(record)
+        peer["mesh"].update(physical_device=1, local_id="14", mte_peers=["5", "9"], mte_peer_edges={"5": [7], "9": [8]})
+        if "host" in change:
+            peer["host"] = change["host"]
+        else:
+            peer["mesh"].update(change)
+        other = copy.deepcopy(record)
+        other["mesh"].update(
+            physical_device=2, local_id="9", mte_peers=["5", "14"], mte_peer_edges={"5": [3], "14": [8]}
+        )
+        return [record, peer, other]
+
+    monkeypatch.setattr(card, "gather_records", gather)
+    if expected:
+        with pytest.raises(ValueError, match=expected):
+            card.prepare(object(), {}, selection)
+    else:
+        card.prepare(object(), {}, selection)
+
+
+def test_mesh_only_missing_local_evidence_is_reported_collectively(card, monkeypatch):
+    records = []
+
+    def gather(_, record):
+        records.append(record)
+        return [record]
+
+    monkeypatch.setattr(card, "gather_records", gather)
+    with pytest.raises(RuntimeError, match="preflight failed collectively.*mte_peers"):
+        card.prepare(object(), {}, {"machine_type": "mesh_only", "physical_device": 0, "local_id": "5"})
+    assert len(records) == 1
+
+
 @pytest.mark.parametrize("kind", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("backend", ["mesh_pcie", "mesh_only"])
 @pytest.mark.parametrize("fault", [None, "local", "remote", "query", "old_library"])
-def test_public_card_construction_checks_before_device_barrier(kind, fault, card, monkeypatch):
+def test_public_card_construction_checks_before_device_barrier(kind, backend, fault, card, monkeypatch):
     pytest.importorskip("torch")
     import deep_ep
     from deep_ep import buffer as legacy
@@ -164,7 +191,17 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
         def num_device_aiv(self):
             return 64
 
-    monkeypatch.setattr(_machine, "select", lambda *args, **kw: {"machine_type": "mesh_pcie", "source": "test"})
+    selection = {"machine_type": backend, "source": "rootinfo"}
+    if backend == "mesh_only":
+        selection.update(
+            physical_device=0,
+            local_id="5",
+            mte_peers=["9"],
+            mte_peer_edges={"9": [7]},
+            mesh_instance="sp_4",
+            topology_sha256="a" * 64,
+        )
+    monkeypatch.setattr(_machine, "select", lambda *args, **kw: selection)
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
     monkeypatch.setattr(public_elastic, "require_native", lambda _: None)
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)
@@ -174,32 +211,39 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
         monkeypatch.setattr(module, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(source_v2, "_validate_group_consensus", lambda *args: None)
     monkeypatch.setattr(source_v2.ElasticBuffer, "barrier", lambda *args, **kw: calls.append("device_barrier"))
-    if fault == "remote":
-        monkeypatch.setattr(
-            card,
-            "gather_records",
-            lambda _, record: [record, ["peer 0 workspace unmapped"]] if isinstance(record, list) else [record, record],
-        )
+
+    def gather(_, record):
+        if isinstance(record, list):
+            return [record, ["peer 0 workspace unmapped"] if fault == "remote" else []]
+        peer = copy.deepcopy(record)
+        if "mesh" in peer:
+            peer["mesh"].update(physical_device=1, local_id="9", mte_peers=["5"], mte_peer_edges={"5": [7]})
+        return [record, peer]
+
+    monkeypatch.setattr(card, "gather_records", gather)
     public = getattr(deep_ep, kind)
-    kwargs = {"machine_type": "mesh_pcie", "num_bytes": 128 * 1024 * 1024}
+    kwargs = {"machine_type": "auto" if backend == "mesh_only" else backend, "num_bytes": 128 * 1024 * 1024}
     if fault:
         with pytest.raises(RuntimeError, match="mapping check failed collectively"):
             public(group, **kwargs)
         assert calls == ["native_init", "mapping", "abort"]
     else:
         result = public(group, **kwargs)
-        assert isinstance(result, public) and result.machine_type == "mesh_pcie"
+        assert isinstance(result, public) and result.machine_type == backend
         assert result.transport == "mte"
         assert calls == ["native_init", "mapping"] + (["device_barrier"] if kind == "ElasticBuffer" else [])
         # The CPU double has no device resources to release.
         result._destroyed = True
 
 
-def test_v2_card_hint_uses_migrated_layout(monkeypatch):
+@pytest.mark.parametrize("backend", ["mesh_pcie", "mesh_only"])
+def test_v2_card_hint_uses_direct_layout(monkeypatch, backend):
     pytest.importorskip("torch")
     from deep_ep.buffers import elastic
     from deep_ep.backends.direct import api as _clos_adapter
 
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(_clos_adapter.ElasticBuffer, "get_buffer_size_hint", lambda *args: 123456)
-    assert elastic.ElasticBuffer.get_buffer_size_hint(None, 129, 6144, 8, machine_type="mesh_pcie") == 123456
+    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": backend, "source": "rootinfo"})
+    machine_type = "auto" if backend == "mesh_only" else backend
+    assert elastic.ElasticBuffer.get_buffer_size_hint(None, 129, 6144, 8, machine_type=machine_type) == 123456

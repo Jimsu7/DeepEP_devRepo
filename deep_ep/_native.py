@@ -161,3 +161,47 @@ def npu_api():
     import torch_npu  # noqa: F401
 
     return torch.npu
+
+
+def _query_sdk_rootinfo(library, physical):
+    """Read this chip's base UB endpoints through the pinned SDK's C interface."""
+    import ctypes
+    import mmap
+
+    get_root = getattr(library, "topo_addr_info_get", None)
+    if get_root is None:
+        return None
+    if not 0 <= physical <= 0x7FFFFFFF:
+        raise ValueError("physical device ID does not fit the SHMEM topology API")
+    get_root.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char), ctypes.POINTER(ctypes.c_size_t)]
+    get_root.restype = ctypes.c_int
+    # The release SDK's size hint is fixed at 4096 and it does not report the
+    # required size on overflow. Reserve the JSON reader's bound once; pages
+    # in this anonymous mapping are backed only when touched.
+    limit = 16 * 1024 * 1024 + 1  # Include the terminating NUL.
+    size = ctypes.c_size_t(limit)
+    with mmap.mmap(-1, limit) as buffer:
+        status = get_root(physical, ctypes.byref(ctypes.c_char.from_buffer(buffer)), ctypes.byref(size))
+        if status:
+            raise RuntimeError(f"topo_addr_info_get({physical}) returned {status}")
+        if not 0 < size.value < limit or buffer[size.value] != 0:
+            raise ValueError("SHMEM returned an invalid RootInfo length")
+        return buffer[: size.value]
+
+
+if __name__ == "__main__":
+    import os
+    import sys
+
+    if len(sys.argv) != 3 or sys.argv[1] != "--rootinfo":
+        raise SystemExit("expected --rootinfo PHYSICAL_ID")
+    # Keep SDK/HAL diagnostics off the pipe carrying the exact returned JSON.
+    with os.fdopen(os.dup(1), "wb") as output:
+        os.dup2(2, 1)
+        directory = Path(__file__).resolve().parent
+        info = json.loads((directory / "_build_info.json").read_text(encoding="utf-8"))
+        bundle = _load_bundled_shmem(directory, info)
+        data = _query_sdk_rootinfo(_shmem_handles[str(bundle / "libshmem.so")], int(sys.argv[2]))
+        if data is None:
+            sys.exit(69)  # EX_UNAVAILABLE
+        output.write(data)

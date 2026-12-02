@@ -6,7 +6,7 @@ from .backends.mesh_clos.buffer import Buffer as MeshClosBuffer
 
 
 class Buffer(MeshClosBuffer, metaclass=MachineSelector):
-    """Select Mesh+Clos, Global Clos or Mesh+PCIe while preserving the V1 interface."""
+    """Construct the V1 Buffer for the selected topology."""
 
 
 def _is_blackwell():

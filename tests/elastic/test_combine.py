@@ -2080,7 +2080,7 @@ void run()
     helpers += section("constexpr uint32_t kWeightThreads =", "__aicore__ inline __gm__ uint64_t* WeightFlag(")
     # Compile the production dispatch schedule too: Notify and Combine must
     # agree with it for every high-rank source/destination and credit edge.
-    dispatch_code = (root / "csrc/kernels/dispatch/dispatch.cpp").read_text(encoding="utf-8")
+    dispatch_code = (root / "csrc/kernels/dispatch/dispatch_impl.hpp").read_text(encoding="utf-8")
     helpers += "\nnamespace dispatch_contract {\n"
     helpers += dispatch_code[
         dispatch_code.index("constexpr uint32_t kMaxDispatchGroupWidth") : dispatch_code.index(
@@ -2744,6 +2744,7 @@ namespace simt {
 std::vector<std::vector<float>> receive;
 std::vector<std::vector<uint64_t>> done;
 std::vector<std::vector<uint32_t>> writes;
+void aclshmemx_instance_ctx_set(uint32_t id) { assert(id == 3); }
 void aclshmem_float_p(float* address, float value, int32_t peer)
 {
     const auto index = address - receive[0].data();
@@ -2808,12 +2809,12 @@ int main()
         for (uint32_t reducer = 0; reducer < reducers; ++reducer) {
             for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x) {
                 ScatterWeights(weights.data(), ids.data(), simt::receive[0].data(), ids.size() * reducer / reducers,
-                               ids.size() * (reducer + 1) / reducers, values);
-                ScatterWeights(nullptr, nullptr, simt::receive[0].data(), 0, 0, values);
+                               ids.size() * (reducer + 1) / reducers, values, 3);
+                ScatterWeights(nullptr, nullptr, simt::receive[0].data(), 0, 0, values, 3);
             }
         }
         for (threadIdx.x = 0; threadIdx.x < 64; ++threadIdx.x) {
-            NotifyWeightRanks(simt::done[0].data() + (world - 1) * 64, world);
+            NotifyWeightRanks(simt::done[0].data() + (world - 1) * 64, world, 3);
         }
         for (uint32_t peer = 0; peer < world; ++peer) {
             assert(simt::done[peer][(world - 1) * 64] == 1);
@@ -2857,7 +2858,8 @@ int main()
                 assert(SoWindowEnd(t, 11) == 14U);
                 assert(SoWindowEnd(t, 15) == 18U);
             }
-            assert(sizeof(t) == 160);
+            static_assert(offsetof(decltype(t), instance_id) == 160 && sizeof(t) == 168);
+            assert(t.instance_id == 0);
             assert(t.weight_topk == 2 && !t.with_weights && t.weight_rows == 0);
             assert(t.weight_recv_offset_bytes % 512 == 0);
             assert(t.weight_local_done_offset_bytes >= t.weight_recv_offset_bytes + uint64_t(tokens) * 2 * 4);
