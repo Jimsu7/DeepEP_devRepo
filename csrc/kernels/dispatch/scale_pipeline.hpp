@@ -188,7 +188,14 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
                            AscendC::TBuf<AscendC::QuePosition::VECCALC>& local_scratch, WqeScratch& wqe_scratch)
 {
     using ascend_deepep::scale_pipeline::Make;
+#ifdef DEEPEP_MESH_AUX_PEER_CAPACITY
+    // Make uses world only to size scratch for the maximum peers per auxiliary worker.
+    constexpr uint32_t representative_world = DEEPEP_MESH_AUX_PEER_CAPACITY * ascend_deepep::scale_pipeline::kWorkers;
+    constexpr auto layout = Make(representative_world, 224U);
+    static_assert(layout.batch != 0U);
+#else
     const auto layout = Make(t.world, 224U);
+#endif
     if (!layout.batch) {
         aclshmemi_kernel_abort("invalid scale peer-double layout");
         return;

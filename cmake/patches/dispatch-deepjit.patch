@@ -1,0 +1,453 @@
+--- a/deep_jit/backend/ascend/backend.hpp
++++ b/deep_jit/backend/ascend/backend.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+
++#include <algorithm>
+ #include <filesystem>
+ #include <memory>
+ #include <string>
+@@ -70,13 +71,63 @@
+         };
+     }
+
++    // The SHMEM device archive contains a Host registrar and a device symbol.
++    // A raw aicorelinux ELF cannot run that registrar: compile and link this
++    // SDK mode with the same mixed-code Bisheng driver used for the AOT DSOs.
++    void compile_shared(const std::filesystem::path& dir, const Config& config, const CompilerOptions& options,
++                        std::vector<std::string> compile_args, bool verbose) const {
++        const auto& archive = config.shmem_device_archive;
++        DJ_HOST_ASSERT(archive.is_absolute() && std::filesystem::is_regular_file(archive),
++                       "Missing SHMEM device archive: {}", archive.string());
++        std::erase(compile_args, "--cce-aicore-only");
++        compile_args.insert(compile_args.end(), {"-xasc", "-std=c++17", "-dc", "-fPIC", "-DDEEPEP_JIT_SHARED_MODULE=1"});
++        if (options.dump_asm.value_or(false)) compile_args.emplace_back("-save-temps=obj");
++        compile_args.insert(compile_args.end(), {"-c", "kernel.asc", "-o", "kernel.mixed.o"});
++
++        const auto home = toolkit.bisheng.parent_path().parent_path();
++        const auto arch = std::to_string(options.arch.value());
++        std::vector<std::string> link_args{
++            toolkit.bisheng.string(), "-shared", "--cce-fatobj-link", "--npu-arch=dav-" + arch,
++            "kernel.mixed.o", archive.string(), "-L" + archive.parent_path().string(), "-lshmem",
++            "-L" + (home / "lib64").string(),
++#if defined(__x86_64__)
++            "-L" + (home / "x86_64-linux/lib64").string(),
++#else
++            "-L" + (home / "aarch64-linux/lib64").string(),
++#endif
++            "-lruntime", "-lascendcl", "-ldl", "-Wl,-z,relro,-z,now,-z,nodelete", "-o", "kernel.so"};
++        auto quote = [](const std::string& arg) {
++            std::string result{"'"};
++            for (char c : arg) {
++                if (c == '\'') result += "'\\''";
++                else result += c;
++            }
++            return result + "'";
++        };
++        auto run = [&](const std::vector<std::string>& args) {
++            std::string command = "cd " + quote(dir.string()) + " &&";
++            for (const auto& arg : args) command += " " + quote(arg);
++            call_external_command(command, verbose);
++            return command;
++        };
++        const auto compile_command = run(compile_args);
++        const auto link_command = run(link_args);
++        const auto binary = dir / "kernel.so";
++        DJ_HOST_ASSERT(std::filesystem::is_regular_file(binary) && std::filesystem::file_size(binary) != 0,
++                       "Bisheng did not produce a mixed module: {}", binary.string());
++        safe_remove_all(dir / "kernel.mixed.o");
++        const json metadata = json::object_t{{"command", compile_command + " && " + link_command},
++            {"config", config.to_json()}, {"compiler_info", compiler_info.to_json()}, {"compiler_options", options.to_json()}};
++        write_file_sync(dir / "meta.json", metadata.dump());
++    }
++
+     void compile(const std::string& source,
+                  std::filesystem::path dir,
+                  const Env& env,
+                  const Config& config,
+                  const CompilerOptions& options) const {
+         // Release GIL to let other Python threads run
+-        GilScopedRelease gil_release;
++        [[maybe_unused]] GilScopedRelease gil_release;
+
+         // Paths
+         dir = std::filesystem::absolute(dir).lexically_normal();
+@@ -96,6 +147,11 @@
+         for (const auto& include_dir: config.include_dirs)
+             base_bisheng_args.emplace_back("-I" + include_dir.string());
+         base_bisheng_args.emplace_back("-I" + toolkit.asc_devkit_include.string());
++
++        if (!config.shmem_device_archive.empty()) {
++            compile_shared(dir, config, options, std::move(base_bisheng_args), print_compiler_command);
++            return;
++        }
+
+         auto bisheng_args = base_bisheng_args;
+         bisheng_args.insert(bisheng_args.end(), {
+@@ -171,7 +227,20 @@
+         DJ_HOST_ASSERT(is_executable(bisheng), "Bisheng compiler is not executable: {}", bisheng.string());
+         DJ_HOST_ASSERT(is_executable(ld_lld), "Ascend linker is not executable: {}", ld_lld.string());
+
+-        const auto asc_devkit_include = home_path / "aarch64-linux/asc/include/adv_api";
++        std::filesystem::path asc_devkit_include;
++#if defined(__x86_64__)
++        const auto host_arch = "x86_64-linux";
++#else
++        const auto host_arch = "aarch64-linux";
++#endif
++        for (const auto& relative : {std::filesystem::path(host_arch) / "asc/include/adv_api",
++                                     std::filesystem::path("asc/include/adv_api"),
++                                     std::filesystem::path("aarch64-linux/asc/include/adv_api")}) {
++            if (std::filesystem::is_directory(home_path / relative)) {
++                asc_devkit_include = home_path / relative;
++                break;
++            }
++        }
+         DJ_HOST_ASSERT(std::filesystem::is_directory(asc_devkit_include),
+                        "Ascend adv_api include directory was not found: {}", asc_devkit_include.string());
+         return {
+--- a/deep_jit/backend/ascend/kernel.hpp
++++ b/deep_jit/backend/ascend/kernel.hpp
+@@ -21,6 +21,7 @@
+
+ #include <deep_jit/backend/ascend/driver.hpp>
+ #include <deep_jit/backend/ascend/options.hpp>
++#include "runtime/dispatch_shared_module.hpp"
+ #include <deep_jit/utils/env.hpp>
+ #include <deep_jit/utils/exception.hpp>
+ #include <deep_jit/utils/gil.hpp>
+@@ -38,6 +39,8 @@
+ // Immutable Ascend kernel handles with shared ownership. Driver resources are
+ // unloaded when the last shared owner is destroyed.
+ class Kernel {
++    std::unique_ptr<deepep::jit::SharedModule> module_;
++    std::string entry_;
+ public:
+     aclrtBinHandle binary_handle{};
+     aclrtFuncHandle kernel_handle{};
+@@ -49,6 +52,10 @@
+     Kernel& operator=(const Kernel&) = delete;
+     Kernel(Kernel&&) = delete;
+     Kernel& operator=(Kernel&&) = delete;
++
++    void check_entry(const std::string& expected) const {
++        DJ_HOST_ASSERT(entry_ == expected, "unexpected device entry: expected {}, got {}", expected, entry_);
++    }
+
+     static std::vector<std::string> parse_kernel_names(const std::filesystem::path& path) {
+         // Read header
+@@ -123,8 +130,15 @@
+
+     static std::shared_ptr<Kernel> load(const std::filesystem::path& dir, const Env& env) {
+         // Release GIL to let other Python threads run
+-        GilScopedRelease gil_release;
+-
++        [[maybe_unused]] GilScopedRelease gil_release;
++
++        const auto module_path = dir / "kernel.so";
++        if (std::filesystem::is_regular_file(module_path)) {
++            auto kernel = std::make_shared<Kernel>();
++            kernel->module_ = std::make_unique<deepep::jit::SharedModule>(module_path);
++            kernel->entry_ = kernel->module_->entry();
++            return kernel;
++        }
+         // Check existence
+         const auto binary_path = dir / "kernel.o";
+         DJ_HOST_ASSERT(std::filesystem::is_regular_file(binary_path),
+@@ -144,6 +158,7 @@
+                        binary_path.string(), kernel_names.size());
+
+         auto kernel = std::make_shared<Kernel>();
++        kernel->entry_ = kernel_names.front();
+         DJ_ACL_CHECK(driver::lazy_aclrtBinaryLoadFromFile(binary_path.c_str(), nullptr, &kernel->binary_handle));
+         DJ_ACL_CHECK(driver::lazy_aclrtBinaryGetFunction(
+             kernel->binary_handle, kernel_names.front().c_str(), &kernel->kernel_handle));
+@@ -159,10 +174,10 @@
+     template <typename... Args>
+     void launch(const LaunchOptions& launch_options, const Args&... args) const {
+         // Release GIL to let other Python threads run
+-        GilScopedRelease gil_release;
++        [[maybe_unused]] GilScopedRelease gil_release;
+
+         // Checks
+-        DJ_HOST_ASSERT(kernel_handle != nullptr, "kernel must be loaded before launch");
++        DJ_HOST_ASSERT(module_ || kernel_handle != nullptr, "kernel must be loaded before launch");
+         DJ_HOST_ASSERT(launch_options.num_blocks.has_value() and *launch_options.num_blocks > 0,
+                        "Ascend block count must be positive");
+         DJ_HOST_ASSERT(launch_options.num_ubuf_bytes.has_value() and *launch_options.num_ubuf_bytes >= 0,
+@@ -172,6 +187,17 @@
+                        *launch_options.num_launch_timeout_secs <= std::numeric_limits<uint16_t>::max(),
+                        "Ascend launch timeout is out of range");
+
++        const aclrtStream stream = launch_options.stream
++            ? *launch_options.stream
++            : c10_npu::getCurrentNPUStream();
++        if (module_) {
++            DJ_HOST_ASSERT(*launch_options.num_launch_timeout_secs == 0, "Mixed module uses the native launch timeout");
++            std::array<void*, sizeof...(Args)> argv{const_cast<void*>(static_cast<const void*>(&args))...};
++            module_->launch(*launch_options.num_blocks, stream, argv.data());
++            if (get_env<bool>("ASCEND_LAUNCH_BLOCKING", false))
++                DJ_ACL_CHECK(driver::lazy_aclrtSynchronizeDevice());
++            return;
++        }
+         // Pack arguments
+         constexpr size_t parameter_size = [] {
+             size_t offset = 0;
+@@ -207,9 +233,6 @@
+             config_ptr = &config;
+         }
+
+-        const aclrtStream stream = launch_options.stream
+-            ? *launch_options.stream
+-            : c10_npu::getCurrentNPUStream();
+         DJ_ACL_CHECK(driver::lazy_aclrtLaunchKernelWithHostArgs(
+             kernel_handle, *launch_options.num_blocks, stream, config_ptr,
+             sizeof...(Args) == 0 ? nullptr : parameter_buffer.data(),
+@@ -221,6 +244,7 @@
+     }
+
+     void unload() noexcept {
++        module_.reset();
+         if (binary_handle == nullptr)
+             return;
+
+--- a/deep_jit/cache/disk.hpp
++++ b/deep_jit/cache/disk.hpp
+@@ -24,6 +24,8 @@
+ // nothing or a complete entry. Uncommitted temporaries are removed on
+ // destruction, including on exception paths.
+ class DiskCacheEntry {
++    const bool shared;
++
+ public:
+     bool hit = false, committed = false;
+
+@@ -36,20 +38,19 @@
+     DiskCacheEntry(DiskCacheEntry&&) = delete;
+     DiskCacheEntry& operator=(DiskCacheEntry&&) = delete;
+
+-    DiskCacheEntry(const bool hit, std::filesystem::path path, std::filesystem::path commit_path = {})
+-        : hit(hit), path(std::move(path)), commit_path(std::move(commit_path)) {}
++    DiskCacheEntry(const bool hit, std::filesystem::path path, std::filesystem::path commit_path = {}, const bool shared = false)
++        : shared(shared), hit(hit), path(std::move(path)), commit_path(std::move(commit_path)) {}
+
+     std::filesystem::path commit() {
+         if (hit or committed)
+             return path;
+
+-        // Mark then fsync the whole tree before publishing
+-        write_file_sync(path / kCommitFileName, "");
+-        fsync_dir(path);
++        write_file_sync(path / kCommitFileName, "", shared);
++        fsync_dir(path, shared);
+
+         // Atomically rename the temporary directory to the final cache path
+         // NOTES: if another rank already created dir_path, rename will fail — that's fine
+-        make_dirs(commit_path.parent_path());
++        make_dirs(commit_path.parent_path(), shared);
+         std::error_code error_code;
+         std::filesystem::rename(path, commit_path, error_code);
+         if (error_code) {
+@@ -77,11 +78,21 @@
+ // Entries live at `<root>/cache/<tag>.<digest>/` and are published with a
+ // ".committed" marker; builds go through `<root>/tmp/<uuid>`.
+ struct DiskCache {
++private:
++    bool shared = false;
++
++public:
+     const std::vector<std::filesystem::path> paths = {};
+
+     explicit DiskCache(std::vector<std::filesystem::path> paths)
+         : paths(std::move(paths)) {
+         DJ_HOST_ASSERT(not this->paths.empty());
++        std::error_code error;
++        const auto status = std::filesystem::status(this->paths[0], error);
++        if (error and error != std::errc::no_such_file_or_directory)
++            DJ_PANIC("failed to get cache root permissions: {}: {}", this->paths[0].string(), error.message());
++        shared = std::filesystem::exists(status) and
++                 (status.permissions() & std::filesystem::perms::set_gid) != std::filesystem::perms::none;
+     }
+
+     static DiskCache from_env(const Env& env) {
+@@ -128,8 +139,9 @@
+
+         // Miss, create an empty temporary directory
+         const auto temporary_path = paths[0] / "tmp" / get_uuid();
+-        std::filesystem::create_directories(temporary_path);
+-        return DiskCacheEntry{false, temporary_path, paths[0] / "cache" / entry_name};
++        make_dirs(temporary_path.parent_path(), shared);
++        make_dirs(temporary_path, shared);
++        return DiskCacheEntry{false, temporary_path, paths[0] / "cache" / entry_name, shared};
+     }
+ };
+
+--- a/deep_jit/runtime/config.hpp
++++ b/deep_jit/runtime/config.hpp
+@@ -16,6 +16,8 @@
+     std::string extra_signature;
+     std::vector<std::filesystem::path> include_dirs;
+     std::vector<std::string> include_prefixes;
++    // A dynamic-metadata SHMEM SDK requires a compiler-registered mixed Host/Device module.
++    std::filesystem::path shmem_device_archive;
+
+     explicit Config(std::filesystem::path python_library_root,
+                     std::string env_prefix,
+@@ -56,6 +58,7 @@
+             include_dir_strings.emplace_back(include_dir.string());
+         return json::object_t {
+             {"python_library_root", python_library_root.string()},
++            {"shmem_device_archive", shmem_device_archive.string()},
+             {"extra_signature", extra_signature},
+             {"include_dirs", include_dir_strings},
+             {"include_prefixes", include_prefixes},
+--- a/deep_jit/runtime/runtime.hpp
++++ b/deep_jit/runtime/runtime.hpp
+@@ -50,6 +50,9 @@
+         //   - Post hook
+         //   - Code (contains its includes)
+         hash_base.update(this->config.extra_signature);
++#ifdef DEEPEP_DISPATCH_DEEPJIT_SIGNATURE
++        hash_base.update(DEEPEP_DISPATCH_DEEPJIT_SIGNATURE);
++#endif
+         hash_base.update(this->backend.compiler_info.get_hash());
+     }
+
+@@ -85,7 +88,7 @@
+         backend.compile(source, entry.path, env, config, options);
+
+         // Publish
+-        GilScopedRelease gil_release;
++        [[maybe_unused]] GilScopedRelease gil_release;
+         return entry.commit();
+     }
+
+--- a/deep_jit/utils/filesystem.hpp
++++ b/deep_jit/utils/filesystem.hpp
+@@ -38,24 +38,42 @@
+     }
+ }
+
+-// Recursively fsync a directory tree, bottom-up: ensures data and directory
+-// entries are visible to other processes on distributed filesystems.
+-inline void fsync_dir(const std::filesystem::path& dir_path) {  // NOLINT(*-no-recursion)
++// Shared cache access, independent of umask; directories retain inherited SGID.
++inline void set_shared_permissions(const std::filesystem::path& path, const bool directory, const bool shared) {
++    if (not shared)
++        return;
++    const auto sgid = directory ? std::filesystem::status(path).permissions() & std::filesystem::perms::set_gid
++                                : std::filesystem::perms::none;
++    const auto mode = static_cast<std::filesystem::perms>(directory ? 0775 : 0664) | sgid;
++    std::error_code error;
++    std::filesystem::permissions(path, mode, std::filesystem::perm_options::replace, error);
++    if (error)
++        DJ_PANIC("failed to set permissions: {}: {}", path.string(), error.message());
++}
++
++// Apply shared permissions to compiler outputs too, then fsync bottom-up.
++inline void fsync_dir(const std::filesystem::path& dir_path, const bool shared) {  // NOLINT(*-no-recursion)
++    set_shared_permissions(dir_path, true, shared);
+     for (const auto& entry : std::filesystem::directory_iterator(dir_path)) {
+-        if (entry.is_directory())
+-            fsync_dir(entry.path());
+-        else if (entry.is_regular_file())
++        const auto status = entry.symlink_status();
++        if (std::filesystem::is_directory(status))
++            fsync_dir(entry.path(), shared);
++        else if (std::filesystem::is_regular_file(status)) {
++            set_shared_permissions(entry.path(), false, shared);
+             fsync_file(entry.path());
++        }
+     }
+     fsync_file(dir_path);
+ }
+
+-inline void make_dirs(const std::filesystem::path& path) {
++inline void make_dirs(const std::filesystem::path& path, const bool shared = false) {
+     // OK if already exists
+     std::error_code error_code;
+     const bool created = std::filesystem::create_directories(path, error_code);
+     if (not (created or error_code.value() == 0))
+         DJ_PANIC("failed to create directory: {}", path.string());
++    if (created)
++        set_shared_permissions(path, true, shared);
+ }
+
+ // Best-effort cache-access bookkeeping. Failure to update an mtime (for
+@@ -70,7 +88,8 @@
+
+ // Write a file and fsync it: on distributed filesystems `close()` alone does
+ // not guarantee that other processes can see the data.
+-inline void write_file_sync(const std::filesystem::path& path, const std::string_view& data) {
++// Shared cache writes use 0664; other writes retain normal creation permissions.
++inline void write_file_sync(const std::filesystem::path& path, const std::string_view& data, const bool shared = false) {
+     std::ofstream output(path, std::ios::binary);
+     if (not output)
+         DJ_PANIC("failed to open for writing: {}", path.string());
+@@ -79,6 +98,7 @@
+     output.close();
+     if (not output)
+         DJ_PANIC("failed to close after writing: {}", path.string());
++    set_shared_permissions(path, false, shared);
+     fsync_file(path);
+ }
+
+--- a/deep_jit/utils/gil.hpp
++++ b/deep_jit/utils/gil.hpp
+@@ -1,7 +1,11 @@
+ #pragma once
+
++#ifndef DJ_DISABLE_GIL
++#define DJ_DISABLE_GIL 0
++#endif
++
++#if !DJ_DISABLE_GIL
+ #include <optional>
+-
+ #include <pybind11/pybind11.h>
+
+ namespace deep_jit {
+@@ -22,3 +26,21 @@
+ };
+
+ }  // namespace deep_jit
++
++#else
++
++namespace deep_jit {
++
++class GilScopedRelease {
++public:
++    GilScopedRelease() = default;
++
++    GilScopedRelease(const GilScopedRelease&) = delete;
++    GilScopedRelease& operator=(const GilScopedRelease&) = delete;
++    GilScopedRelease(GilScopedRelease&&) = delete;
++    GilScopedRelease& operator=(GilScopedRelease&&) = delete;
++};
++
++}  // namespace deep_jit
++
++#endif
+--- a/deep_jit/utils/lazy.hpp
++++ b/deep_jit/utils/lazy.hpp
+@@ -53,14 +53,17 @@
+         return handle;                                                                        \
+     }
+
++#define DJ_STRINGIFY(name) #name
++
+ #define DJ_DECL_LAZY_DL_FUNCTION(handle_func_name, name)                                                                   \
+     template <typename... Args>                                                                                            \
+     static auto lazy_##name(Args&&... args) {                                                                              \
+         static const auto func = []() {                                                                                    \
+-            void* symbol = ::dlsym(handle_func_name(), #name);                                                             \
++            void* symbol = ::dlsym(handle_func_name(), DJ_STRINGIFY(name));                                                \
+             if (symbol == nullptr) {                                                                                       \
+                 const char* error = ::dlerror();                                                                           \
+-                DJ_PANIC("failed to load {} from {}: {}", #name, #handle_func_name, error == nullptr ? "unknown" : error); \
++                DJ_PANIC("failed to load {} from {}: {}", DJ_STRINGIFY(name),                                              \
++                         #handle_func_name, error == nullptr ? "unknown" : error);                                         \
+             }                                                                                                              \
+             return reinterpret_cast<decltype(&name)>(symbol);                                                              \
+         }();                                                                                                               \
