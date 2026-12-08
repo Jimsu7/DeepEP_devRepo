@@ -32,6 +32,16 @@ def _selection_worker(rank, store, result_dir):
         results.append("peer_error_rejected")
         assert _machine.select("mesh_clos", group)["machine_type"] == "mesh_clos"
         results.append("collective_order_preserved")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_machine, "host_identity", lambda: f"host-{rank}")
+            with pytest.raises(ValueError, match=r"cross-host EP.*ranks_per_host=\[1, 1\]"):
+                _machine.select("mesh_clos", group)
+            # A subgroup containing only rank 1 remains local even though WORLD spans two hosts.
+            solo = dist.new_group([1], backend="gloo", timeout=timedelta(seconds=30))
+            if rank == 1:
+                assert _machine.select("mesh_clos", solo)["machine_type"] == "mesh_clos"
+                dist.destroy_process_group(solo)
+        results.append("placement_scoped_to_ep_group")
         import deep_ep
         from deep_ep import buffer as legacy
         from deep_ep.buffers import elastic
@@ -127,6 +137,7 @@ def test_two_rank_gloo_selection(tmp_path):
             "mixed_rejected",
             "peer_error_rejected",
             "collective_order_preserved",
+            "placement_scoped_to_ep_group",
             "legacy_transport_ignored_collectively",
             "card_collective_guards",
         ]

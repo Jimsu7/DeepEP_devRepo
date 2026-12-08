@@ -5,12 +5,14 @@ products do not silently select an algorithm. Physical IDs are never EP ranks.
 """
 
 import ctypes
+from collections import Counter
 import hashlib
 import json
 import inspect
 import subprocess
 from pathlib import Path
 import sys
+import uuid
 
 if __package__:
     from ._backend_lock import LOCK
@@ -174,6 +176,14 @@ def detect(rootinfo_path=None):
     return detect_physical(physical_device(), rootinfo_path)
 
 
+def host_identity():
+    """Return the Linux boot ID shared by ranks on the same host."""
+    boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    if boot.int == 0:
+        raise ValueError("Linux boot ID is unset")
+    return str(boot)
+
+
 def detect_physical(physical, rootinfo_path=None):
     """Use the runtime classification rules without selecting/initializing an NPU.
 
@@ -232,8 +242,10 @@ def gather_records(group, record):
 
 
 def select(machine_type="auto", group=None, rootinfo_path=None):
-    error, result = None, None
+    host, error, result = None, None, None
     try:
+        if group is not None:
+            host = host_identity()
         machine_type = normalize_machine_type(machine_type)
         if machine_type not in KINDS:
             raise ValueError(f"machine_type must be one of {KINDS}")
@@ -242,12 +254,15 @@ def select(machine_type="auto", group=None, rootinfo_path=None):
         )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    record = {"selection": result, "error": error}
+    record = {"selection": result, "host": host, "error": error}
     if group is not None:
         records = gather_records(group, record)
         failed = [(i, r["error"]) for i, r in enumerate(records) if r["error"]]
         if failed:
             raise RuntimeError(f"machine selection failed collectively: {failed}")
+        counts = Counter(r["host"] for r in records)
+        if len(counts) > 1:
+            raise ValueError(f"cross-host EP groups are not supported: ranks_per_host={list(counts.values())}")
         if len({r["selection"]["machine_type"] for r in records}) != 1:
             raise ValueError("EP ranks selected different machine backends")
     if error:

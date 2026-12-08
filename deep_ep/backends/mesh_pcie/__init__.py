@@ -1,19 +1,7 @@
 """Single-host MESH_PCIE policy over the existing MTE V1/V2 kernels."""
 
-from pathlib import Path
-import uuid
-
 from ..direct import api
-from ..._machine import gather_records
-
-
-def host_identity():
-    # Hostname/IP can be shared or differ across containers. A Linux boot ID
-    # identifies the current OS instance; unavailable evidence fails closed.
-    boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-    if boot.int == 0:
-        raise ValueError("Linux boot ID is unset")
-    return str(boot)
+from ..._machine import gather_records, host_identity
 
 
 def prepare(group, options):

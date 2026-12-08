@@ -75,7 +75,7 @@ def test_consensus_rejects_mixed_backends_and_local_errors(monkeypatch):
 
     class Group:
         def allgather(self, record):
-            return [record, {"selection": {"machine_type": "global_clos"}, "error": None}]
+            return [record, {**record, "selection": {"machine_type": "global_clos"}}]
 
     monkeypatch.setitem(sys.modules, "mpi4py.MPI", SimpleNamespace(Comm=Group))
     with pytest.raises(ValueError, match="different"):
