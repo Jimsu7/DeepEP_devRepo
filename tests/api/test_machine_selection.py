@@ -114,7 +114,8 @@ def test_unrelated_allgather_object_is_rejected(monkeypatch):
     assert "mpi4py.MPI" not in sys.modules
 
 
-def test_driver_timeout_is_not_retried(monkeypatch):
+@pytest.mark.parametrize("query", [_machine.board_id, _machine.pod_location])
+def test_driver_timeout_is_not_retried(monkeypatch, query):
     calls = []
 
     def run(*args, **kwargs):
@@ -123,7 +124,7 @@ def test_driver_timeout_is_not_retried(monkeypatch):
 
     monkeypatch.setattr(_machine.subprocess, "run", run)
     with pytest.raises(subprocess.TimeoutExpired):
-        _machine.board_id(0)
+        query(0)
     assert len(calls) == 1 and calls[0]["timeout"] == 5
 
 
@@ -281,13 +282,23 @@ def machine_script():
     return module
 
 
-def write_clos_files(tmp_path):
-    root, topo = topology()
+def write_clos_files(tmp_path, kind="clos"):
+    root, topo = topology(kind)
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo), encoding="utf-8")
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root), encoding="utf-8")
     return root_path
+
+
+@pytest.mark.parametrize("board", [0x03, 0x07])
+def test_pod_rootinfo_retains_verified_board_for_placement(monkeypatch, tmp_path, board):
+    rootinfo = write_clos_files(tmp_path, "mesh_clos")
+    queries = []
+    monkeypatch.setattr(_machine, "board_id", lambda physical: queries.append(physical) or board)
+    selection = _machine.detect_physical(0, rootinfo)
+    assert (selection["source"], selection["machine_type"], selection["board"]) == ("rootinfo", "mesh_clos", board)
+    assert queries == [0]
 
 
 @pytest.mark.parametrize("expected,code", [("global_clos", 0), ("mesh_clos", 1), ("mesh_pcie", 1)])

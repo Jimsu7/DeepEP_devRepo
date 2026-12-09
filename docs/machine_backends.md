@@ -110,14 +110,29 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
 公共 `Buffer` 和 `ElasticBuffer` 使用传入的 EP 组交换后端选择和 Linux boot ID。
-同机时按原有机型选择后端。跨机时，每个 rank 都须识别为 `global_clos`，才进入同一套 Direct UDMA 实现。
-例如，两台服务器各用 4 张卡，全部识别为 Global Clos 就继续；全部为 Mesh+Clos 或 Mesh+PCIe 就在创建后端前报错。
-只要后端一致且满足这条机型规则，选择器不要求各主机卡数相等或 rank 连续。
-放行选路后仍须在同一套可达的设备 Clos 网络上完成 SHMEM 初始化；UDMA 负责远端数据传输，Notify 的远端元数据读取还需要 MTE 映射。
+同机时按原有机型选择后端。跨机时先核对全组的后端选择，再按该后端的规则判断。
+
+- **Global Clos**：沿用 Direct UDMA，选择器不限制各主机的卡数或 rank 顺序。
+- **Mesh+Clos（Pod）**：自动识别支持 `0x03` 和 `0x07`。
+  显式指定 `machine_type="pod"` 或 `"mesh_clos"` 时，由调用方确认机型。
+  V2 `ElasticBuffer` 的每个 rank 对当前物理卡做一次 DCMI SPOD 查询，
+  同时读取 `super_pod_id` 和 `server_index`。
+  SHMEM 按超节点号标识 Pod 的 Clos 实例。选择器先核对全组属于同一超节点，
+  再用 `server_index` 核对逻辑 Mesh 分组。
+  内核按 `rank // 8` 划分的每个逻辑 Mesh 须对应不同的硬件 Mesh 域。
+  同一逻辑 Mesh 内的 `server_index` 必须相同。
+  查询失败、字段无效或分组不匹配时，全组在创建后端前报错。
+  这里沿用内核的逻辑分组，无需指定每台主机的卡数、服务器索引顺序或物理卡号顺序。
+  V1 `Buffer` 仍仅支持单域 Mesh+Clos 资源。
+- **Mesh+PCIe**：保持同机限制。
+
+Pod 自动识别沿用上文的文件优先规则，布局检查复用已识别的物理卡号。
+显式指定 Pod 时直接取当前物理卡号并查询位置，跳过 RootInfo 和板号探测。
+通过选路只说明拓扑声明与内核分组相符，实际通信仍须满足对应后端的 SHMEM 映射、链路和算子要求。
 
 可显式设置 `machine_type`。同机或无组时，显式选择跳过自动探测。
-跨机时，若有成员显式指定 `global_clos`（含别名 `clos_only`），仅这些成员用原有 RootInfo／板号规则补查，
-全组交换补查结果。已自动识别的成员复用原结果。探测失败或得到其他机型时，全组报错。
+跨机时，显式指定 Global Clos 的成员仍须用原有 RootInfo／板号规则确认机型，
+已自动识别的成员复用原结果。任一成员查询失败时，全组收到错误。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
 不增加框架进程组，调用方须保证全体 rank 选择一致。

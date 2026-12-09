@@ -78,8 +78,27 @@ def _selection_worker(rank, store, result_dir):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(_machine, "host_identity", lambda: f"host-{rank}")
             with pytest.raises(ValueError, match=r"cross-host EP.*ranks_per_host=\[1, 1\]"):
-                _machine.select("mesh_clos", group)
+                _machine.select("mesh_pcie", group)
             _check_cross_host_global_clos(rank, group)
+            pod = {"machine_type": "mesh_clos", "board": 0x07, "source": "rootinfo", "physical_device": rank}
+
+            def detect_pod(_):
+                assert rank == 0, "explicit rank ran detection"
+                return pod
+
+            patch.setattr(_machine, "detect", detect_pod)
+            patch.setattr(_machine, "physical_device", lambda: rank)
+            with pytest.raises(ValueError, match="cross-host EP.*V1"):
+                _machine.select("mesh_clos", group, allow_cross_host_mesh=rank == 0)
+
+            def query_pod(physical):
+                if physical == 1:
+                    raise OSError("SPOD query failed")
+                return (12, 20)
+
+            patch.setattr(_machine, "pod_location", query_pod)
+            with pytest.raises(ValueError, match="1.*SPOD query failed"):
+                _machine.select("auto" if rank == 0 else "pod", group)
             # A subgroup containing only rank 1 remains local even though WORLD spans two hosts.
             solo = dist.new_group([1], backend="gloo", timeout=timedelta(seconds=30))
             if rank == 1:
