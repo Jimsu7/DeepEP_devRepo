@@ -109,8 +109,15 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 `rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
-现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
-自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
+公共 `Buffer` 和 `ElasticBuffer` 使用传入的 EP 组交换后端选择和 Linux boot ID。
+同机时按原有机型选择后端。跨机时，每个 rank 都须识别为 `global_clos`，才进入同一套 Direct UDMA 实现。
+例如，两台服务器各用 4 张卡，全部识别为 Global Clos 就继续；全部为 Mesh+Clos 或 Mesh+PCIe 就在创建后端前报错。
+只要后端一致且满足这条机型规则，选择器不要求各主机卡数相等或 rank 连续。
+放行选路后仍须在同一套可达的设备 Clos 网络上完成 SHMEM 初始化；UDMA 负责远端数据传输，Notify 的远端元数据读取还需要 MTE 映射。
+
+可显式设置 `machine_type`。同机或无组时，显式选择跳过自动探测。
+跨机时，若有成员显式指定 `global_clos`（含别名 `clos_only`），仅这些成员用原有 RootInfo／板号规则补查，
+全组交换补查结果。已自动识别的成员复用原结果。探测失败或得到其他机型时，全组报错。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
 不增加框架进程组，调用方须保证全体 rank 选择一致。

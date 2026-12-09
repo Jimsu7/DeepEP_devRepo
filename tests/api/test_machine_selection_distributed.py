@@ -8,6 +8,49 @@ import time
 import pytest
 
 
+def _check_cross_host_global_clos(rank, group):
+    import torch.distributed as dist
+    from deep_ep import _machine
+
+    path = f"/test/rank-{rank}.json"
+    probes, gathers = [], []
+    original_gather = _machine.gather_records
+    peer_kind = "global_clos"
+
+    def detect(rootinfo_path):
+        probes.append(rootinfo_path)
+        if rank == 1 and peer_kind is None:
+            raise ValueError("invalid RootInfo")
+        return {"machine_type": peer_kind if rank == 1 else "global_clos", "source": "rootinfo"}
+
+    def gather(ep_group, record):
+        assert ep_group is group
+        gathers.append(record)
+        return original_gather(ep_group, record)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_machine, "detect", detect)
+        patch.setattr(_machine, "gather_records", gather)
+        for modes, exchanges in [(("auto", "auto"), 1), (("auto", "clos_only"), 2), (("global_clos", "clos_only"), 2)]:
+            probes.clear()
+            gathers.clear()
+            selected = _machine.select(modes[rank], group, path)
+            assert selected["machine_type"] == "global_clos"
+            assert probes == [path]
+            assert len(gathers) == exchanges
+
+        for peer_kind, detail in [("mesh_clos", "detected mesh_clos"), (None, "invalid RootInfo")]:
+            with pytest.raises(ValueError, match=detail) as error:
+                _machine.select("auto" if rank == 0 else "global_clos", group, path)
+            messages = [None, None]
+            dist.all_gather_object(messages, str(error.value), group=group)
+            assert messages[0] == messages[1]
+            assert "(1," in messages[0]
+
+        with pytest.raises(ValueError, match="different machine backends"):
+            _machine.select("mesh_clos" if rank == 0 else "global_clos", group)
+
+
 def _selection_worker(rank, store, result_dir):
     import torch.distributed as dist
     from deep_ep import _machine
@@ -36,12 +79,14 @@ def _selection_worker(rank, store, result_dir):
             patch.setattr(_machine, "host_identity", lambda: f"host-{rank}")
             with pytest.raises(ValueError, match=r"cross-host EP.*ranks_per_host=\[1, 1\]"):
                 _machine.select("mesh_clos", group)
+            _check_cross_host_global_clos(rank, group)
             # A subgroup containing only rank 1 remains local even though WORLD spans two hosts.
             solo = dist.new_group([1], backend="gloo", timeout=timedelta(seconds=30))
             if rank == 1:
                 assert _machine.select("mesh_clos", solo)["machine_type"] == "mesh_clos"
                 dist.destroy_process_group(solo)
         results.append("placement_scoped_to_ep_group")
+        results.append("cross_host_global_clos_verified")
         import deep_ep
         from deep_ep import buffer as legacy
         from deep_ep.buffers import elastic
@@ -138,6 +183,7 @@ def test_two_rank_gloo_selection(tmp_path):
             "peer_error_rejected",
             "collective_order_preserved",
             "placement_scoped_to_ep_group",
+            "cross_host_global_clos_verified",
             "legacy_transport_ignored_collectively",
             "card_collective_guards",
         ]

@@ -1,5 +1,7 @@
 """Check the host placement of an EP group before constructing a Buffer."""
 
+import sys
+
 import pytest
 
 from deep_ep import _machine
@@ -32,7 +34,7 @@ def test_single_host_preserves_selection(monkeypatch, ep_group, kind, automatic)
     assert _machine.select("auto" if automatic else kind, group) == expected
 
 
-@pytest.mark.parametrize("kind", ["mesh_clos", "global_clos", "mesh_pcie"])
+@pytest.mark.parametrize("kind", ["mesh_clos", "mesh_pcie"])
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize(
     "hosts,counts",
@@ -47,7 +49,7 @@ def test_cross_host_layout_is_rejected(monkeypatch, ep_group, kind, automatic, h
 
 
 @pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])
-@pytest.mark.parametrize("kind", ["mesh_clos", "global_clos", "mesh_pcie"])
+@pytest.mark.parametrize("kind", ["mesh_clos", "mesh_pcie"])
 def test_cross_host_fails_before_backend_construction(monkeypatch, ep_group, api_name, kind):
     import deep_ep
     from deep_ep import buffer as legacy
@@ -65,6 +67,32 @@ def test_cross_host_fails_before_backend_construction(monkeypatch, ep_group, api
     monkeypatch.setattr(public.__bases__[0], "__init__", unexpected)
     with pytest.raises(ValueError, match="cross-host EP"):
         public(ep_group("AAAABBBB"), machine_type=kind)
+
+
+@pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("hosts", ["AAAABBBB", "AABC"])
+def test_cross_host_global_clos_constructs_udma_backend(monkeypatch, ep_group, api_name, hosts):
+    import deep_ep
+    from deep_ep.backends import global_clos
+
+    public = getattr(deep_ep, api_name)
+    group = ep_group(hosts)
+    monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
+    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "global_clos", "source": "rootinfo"})
+
+    class Backend:
+        def __init__(self, *args, **kwargs):
+            assert args == (group,)
+            assert kwargs == {"transport": "udma"}
+
+    def buffer_class(name):
+        assert name == api_name
+        return Backend
+
+    monkeypatch.setattr(global_clos, "buffer_class", buffer_class)
+    buffer = public(group)
+    assert isinstance(buffer, Backend)
+    assert buffer.machine_type == "global_clos"
 
 
 def test_host_query_error_is_exchanged(monkeypatch):
@@ -101,4 +129,4 @@ def test_v1_keyword_mpi_comm_uses_the_same_host_check(monkeypatch, ep_group):
 
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
     with pytest.raises(ValueError, match="cross-host EP"):
-        deep_ep.Buffer(None, comm=ep_group("AB"), machine_type="global_clos")
+        deep_ep.Buffer(None, comm=ep_group("AB"), machine_type="mesh_clos")
