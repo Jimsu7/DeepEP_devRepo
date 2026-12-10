@@ -287,7 +287,6 @@ struct DeepepSecondaryState {
     uint32_t wqe_cache_valid = 0;
     uint64_t fm_context = 0, fm_queue = 0;
     uint32_t fm_slot = 0, fm_checkpoints = 0;
-    bool dynamic_peers = false;
     // GM_ADDR is a pointer macro, so each member needs its own declaration.
     GM_ADDR hidden;
     GM_ADDR workspace;
@@ -461,7 +460,6 @@ using ascend_deepep::DispatchTiling;
 #include "fm_simt.hpp"
 
 #include "fm_forward.hpp"
-#include "peer_dispatch.hpp"
 
 template <bool Profile>
 __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR forward, GM_ADDR counts,
@@ -523,7 +521,6 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
         s.world = t.world;
         s.core = core;
         s.lanes = t.world < 8U ? t.world : 8U;
-        s.dynamic_peers = t.peer_routes.enabled != 0U;
         s.row_bytes = t.hidden * (t.fp8 ? 1U : 2U);
         s.magic = t.generation;
         s.clos_relay_mailbox = t.peer_table + t.plan_mailbox_offset;
@@ -537,14 +534,7 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
         p.clos_peer_table = t.peer_table;
         p.clos_peer_rows = t.peer_table + t.plan_rows_offset;
         const uint32_t local_first = ascend_deepep::scale_clos::LocalFirst(t.world);
-        if (s.dynamic_peers) {
-            if (core <= ascend_deepep::kClosPeerOwner) {
-                DispatchPeerTasks<Profile>(p, t, forward, counts, copy, slots, wqe);
-            } else if (core >= local_first) {
-                DispatchDeepepLocalCopy(p, wqe, copy, slots);
-                ForwardPeer<Profile, true>(s, t, forward, counts, copy, slots, wqe);
-            }
-        } else if (core == 7U && t.world != 8U) {
+        if (core == 7U && t.world != 8U) {
             if (t.world > 8U) RunClosRelayAssist<Profile>(s, copy);
         } else if (core >= 8U && core < local_first) {
             if (t.world > 8U) DispatchClosSplitQp<Profile>(p, wqe, copy, slots);
@@ -559,7 +549,7 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
             DispatchDeepepLocalCopy(p, wqe, copy, slots);
         }
         DispatchProfileMark<Profile>(profile, 4U);
-        if (!s.dynamic_peers && (core < 7U || core >= local_first)) {
+        if (core < 7U || core >= local_first) {
             if (core < 7U)
                 ForwardPeer<Profile, false>(s, t, forward, counts, copy, slots, wqe);
             else

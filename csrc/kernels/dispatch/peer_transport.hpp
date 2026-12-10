@@ -689,7 +689,6 @@ __aicore__ inline void CacheClosDirectories(const ascend_deepep::DispatchTiling&
         trap();
         return;
     }
-    if (t.peer_routes.enabled) return;
     auto first = ClosDirectory(slots, 0U);
     auto second = ClosDirectory(slots, 1U);
     NativeLoad(first, reinterpret_cast<__gm__ uint32_t*>(t.peer_table + 64U), t.world * 4U);

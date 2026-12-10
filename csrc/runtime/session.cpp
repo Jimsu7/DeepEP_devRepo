@@ -438,50 +438,6 @@ uintptr_t Session::workspace_address() const
     return reinterpret_cast<uintptr_t>(workspace_);
 }
 
-std::vector<int> Session::query_peer_layers()
-{
-    InstanceLock guard(instance_mutex());
-    check_context();
-    if (!udma_ || !peer_table_) throw std::invalid_argument("Peer routes require an Elastic UDMA session");
-    if (route_state_ != RouteState::Unqueried) throw std::logic_error("Peer routes already queried or finalized");
-    select_instance(instance_id_);
-    using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
-    const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
-    if (!get_layer) throw std::runtime_error("SHMEM lacks aclshmemx_get_qp_net_layer for peer routing");
-
-    // Every non-self peer has QP0 even with sparse masks. Other QPs may use a different route.
-    ascend_deepep::PeerRoutes routes{};
-    std::vector<int> layers(world_, -1);
-    for (int peer = 0; peer < world_; ++peer) {
-        if (peer == rank_) continue;
-        aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
-        const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, 0U, &layer);
-        if (status != 0 || (layer != ACLSHMEM_NET_LAYER_0 && layer != ACLSHMEM_NET_LAYER_1)) {
-            throw std::runtime_error("Cannot resolve UDMA QP0 for peer " + std::to_string(peer) +
-                                     " (status=" + std::to_string(status) + ", layer=" + std::to_string(layer) + ")");
-        }
-        if (layer == ACLSHMEM_NET_LAYER_0) routes.mesh[peer / 32] |= 1U << (peer % 32);
-        layers[peer] = static_cast<int>(layer);
-    }
-    // Publish only a complete row. All ranks must agree on the schedule before using it.
-    peer_routes_ = routes;
-    route_state_ = RouteState::Queried;
-    return layers;
-}
-
-void Session::set_peer_routes(bool enabled)
-{
-    // The collective already checked each device during query_peer_layers().
-    // Committing its decision must not start another fallible device operation.
-    InstanceLock guard(instance_mutex());
-    if (closed_ || poisoned_) throw std::logic_error("Cannot set peer routes on an inactive session");
-    if (route_state_ == RouteState::Finalized) throw std::logic_error("Peer routes already finalized");
-    if (enabled && route_state_ != RouteState::Queried)
-        throw std::logic_error("Query peer routes before enabling them");
-    peer_routes_.enabled = enabled;
-    route_state_ = RouteState::Finalized;
-}
-
 void Session::barrier()
 {
     InstanceLock guard(instance_mutex());

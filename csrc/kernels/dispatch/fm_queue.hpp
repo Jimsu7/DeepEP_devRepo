@@ -63,9 +63,6 @@ __aicore__ inline void FinishFmRows(DeepepSecondaryState& s, uint32_t peer, __ub
 {
     auto* flag = reinterpret_cast<__gm__ uint64_t*>(s.sync + uint64_t(s.world) * kRankSyncSlotBytes + kFmFenceOffset +
                                                     uint64_t(s.rank % 8U) * 512U);
-    // Different logical groups can now send to the same peer on QP0. Use a
-    // source-private SO sink, separate from ready (0) and the immutable value (3).
-    if (s.dynamic_peers) flag = GetPeerCompletionFlag(s.rank, GetGroupRankIndex(peer, s.world), 2U, s.sync);
     auto* value = GetPeerCompletionFlag(s.rank, GetGroupRankIndex(peer, s.world), kPeerCompletionValueSlot, s.sync);
     aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kUdmaSyncSoCqeConfig>(
         flag, value, reinterpret_cast<__ubuf__ uint64_t*>(scratch + kFmControlScratchOffset), 1U, peer, 0U, EVENT_ID0);

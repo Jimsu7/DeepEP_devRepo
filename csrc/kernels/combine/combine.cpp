@@ -1283,13 +1283,11 @@ __aicore__ inline void SendPartial(GM_ADDR workspace, GM_ADDR input, GlobalTenso
     const uint32_t server_num = ascend_deepep::CombineReturnSlots(tiling.rank_num, tiling.weight_topk);
     const uint64_t source_task_base = uint64_t(destination_rank) * tiling.forward_row_capacity;
     const bool remote_destination = destination_rank != tiling.rank_id;
-    const bool use_mte = !remote_destination ||
-                         (tiling.peer_routes.enabled ? ascend_deepep::IsMeshPeer(tiling.peer_routes, destination_rank)
-                                                     : UseLocalMte(tiling.rank_num) && !UseEp8ReturnPipeline(tiling));
+    const bool use_mte =
+        UseEp8ReturnPipeline(tiling) ? !remote_destination : UseLocalMte(tiling.rank_num) || !remote_destination;
     LocalPutBatch batch;
     if (!use_mte)
-        batch.Init(workspace, destination_rank, tiling.hidden_size * 2U, wqe_scratch_ub,
-                   tiling.peer_routes.enabled || UseEp8ReturnPipeline(tiling));
+        batch.Init(workspace, destination_rank, tiling.hidden_size * 2U, wqe_scratch_ub, UseEp8ReturnPipeline(tiling));
     uint32_t rows = 0;
     LocalMteCopy copy;
     if (use_mte) {
@@ -1495,7 +1493,7 @@ __aicore__ inline void WaitGatewayWindow(GM_ADDR workspace, const CombineTiling&
                                          uint32_t chunk, LocalTensor<uint64_t> signal_ub)
 {
     const uint32_t end = SoWindowEnd(tiling, chunk);
-    const bool remote = !tiling.peer_routes.enabled && gateway / 8U != tiling.rank_id / 8U;
+    const bool remote = gateway / 8U != tiling.rank_id / 8U;
     if (remote && end > 0U && SoWindowEnd(tiling, end - 1U) == end &&
         CrossSoRequired(tiling, gateway, tiling.rank_id, end - 1U)) {
         WaitCompletionFlags(workspace, CrossCompletionSlot(tiling, gateway, end - 1U, 0U), 2U, signal_ub);
@@ -1531,7 +1529,7 @@ __aicore__ inline void WaitSourceChunk(GM_ADDR workspace, const CombineTiling& t
                                 window_end + 1U);
                 continue;
             }
-            const bool remote = !tiling.peer_routes.enabled && gateway / 8U != tiling.rank_id / 8U;
+            const bool remote = gateway / 8U != tiling.rank_id / 8U;
             const bool parity = remote && window_end > 0U && SoWindowEnd(tiling, window_end - 1U) == window_end &&
                                 CrossSoRequired(tiling, gateway, tiling.rank_id, window_end - 1U);
             for (uint32_t so = parity ? window_end - 1U : window_end; so <= window_end; ++so) {
@@ -2222,47 +2220,6 @@ __aicore__ inline void PublishWeightDone(GM_ADDR workspace, const CombineTiling&
     PipeBarrier<PIPE_ALL>();
 }
 
-// Logical groups determine the partial rows, but never the physical sender.
-// All Clos peers share one QP0 producer. Mesh workers copy to mapped workspaces.
-template <bool EnableTrace>
-__aicore__ inline void ReturnByPeer(GM_ADDR workspace, GM_ADDR input, GlobalTensor<int32_t>& forward,
-                                    GlobalTensor<int32_t>& ranges, const CombineTiling& tiling, uint32_t core,
-                                    uint32_t reducers, LocalTensor<uint8_t> copy, LocalTensor<uint64_t> signal,
-                                    __ubuf__ uint8_t* scratch, Trace<EnableTrace>& trace)
-{
-    constexpr uint32_t self_owner = ascend_deepep::kClosPeerOwner + 1U;
-    if (core > self_owner) return;
-    // Reduction epochs increase in chunk-major order. Waiting for the last
-    // group of a window covers all destinations, including empty chunks.
-    const uint32_t last_group = tiling.total_chunk_num - tiling.chunks_per_group;
-    for (uint32_t begin = 0; begin < tiling.chunks_per_group;) {
-        const uint32_t end = SoWindowEnd(tiling, begin);
-        WaitReduceDone(workspace, tiling, last_group + end, reducers, copy.ReinterpretCast<int32_t>());
-        for (uint32_t peer = 0; peer < tiling.rank_num; ++peer) {
-            const bool self = peer == tiling.rank_id;
-            const uint32_t owner = self ? self_owner : ascend_deepep::PeerOwner(tiling.peer_routes, peer);
-            if (owner != core) continue;
-            const bool udma = !self && !ascend_deepep::IsMeshPeer(tiling.peer_routes, peer);
-            for (uint32_t chunk = begin; chunk <= end; ++chunk) {
-                const uint64_t index = (uint64_t(peer) * tiling.chunks_per_group + chunk) * 2U;
-                const uint32_t first = ranges.GetValue(index), last = ranges.GetValue(index + 1U);
-                if (first == last) continue;
-                SendPartial(workspace, input, forward, tiling, peer, first, last, copy, scratch, trace, ~0U);
-                if (udma) aclshmemx_udma_qp_quiet(peer, 0U);
-            }
-            // A single ready flag covers this peer's entire window, even
-            // when it had no rows. Self reuses the original monotonic epoch.
-            if (self) {
-                StoreFlag(Flag(workspace, SelfCopyDoneSlot(tiling, tiling.rank_id % 8U)), signal, end + 1U);
-            } else {
-                PublishLocalMteFlag(Flag(workspace, CrossCompletionSlot(tiling, tiling.rank_id, end, 0U)), peer,
-                                    tiling.rank_id, signal);
-            }
-        }
-        begin = end + 1U;
-    }
-}
-
 template <bool EnableTrace, bool EnableProfile = false>
 __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward_list, GM_ADDR forward_counts,
                                GM_ADDR backward_list, GM_ADDR backward_counts, GM_ADDR token_server_mask,
@@ -2284,8 +2241,7 @@ __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward
     const uint32_t local_sender_num = UseEp8ReturnPipeline(tiling) ? 11U : 32U;
     const uint32_t reduce_core_begin = GetBlockNum() / 2U;
 #else
-    const uint32_t local_sender_num = tiling.peer_routes.enabled ? 8U : local_rank_num;
-    const uint32_t reduce_core_begin = 8U + cross_sender_num;
+    const uint32_t local_sender_num = local_rank_num, reduce_core_begin = 8U + cross_sender_num;
 #endif
     const uint32_t reduce_core_num = GetBlockNum() - reduce_core_begin;
     const bool is_cross_sender = IsCrossPhysicalCore(tiling, core_id);
@@ -2370,9 +2326,8 @@ __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward
         profile.Set(diagnostics::GatherEnd, profile.Get(diagnostics::ProducerBegin));
     }
 #endif
-    // Dynamic gathers use the same mapped workspaces as Notify. Only the
-    // return worker for Clos may submit to a shared QP0.
-    const bool local_mte = tiling.peer_routes.enabled || UseLocalMte(tiling.rank_num);
+    const bool local_mte = UseLocalMte(tiling.rank_num);
+    // Each local core owns one MESH peer's QP0 or MTE stream, including its final drain.
 #ifdef DEEPEP_COMBINE_EP8
     if (false) {
 #else
@@ -2583,11 +2538,10 @@ __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward
     if (tiling.with_weights && is_reduce_core && reduce_core_index == 0U) {
         PublishWeightDone(workspace, tiling, reduce_core_num);
     }
-    if (tiling.peer_routes.enabled) {
-        ReturnByPeer(workspace, input, forward_list_gm, chunk_ranges_gm, tiling, core_id, reduce_core_num, copy_ub,
-                     signal_ub, wqe_scratch_ub, trace_recorder);
-    } else if (core_id < local_sender_num) {
-        // With 64 AIVs, EP8 uses expert cores 32..63 and return owners 0..10.
+    // With 64 AIVs, EP8 uses expert cores 32..63 and return
+    // owners 0..10. Source consumers use 32..63 in the first two windows
+    // and 11..63 only in the final window.
+    if (core_id < local_sender_num) {
         // All gather submissions finish first to avoid blocking a later group's
         // inputs while waiting for this local return's reduce_done.
 #ifdef DEEPEP_COMBINE_EP8

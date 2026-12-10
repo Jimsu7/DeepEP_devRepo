@@ -3,7 +3,6 @@
 #pragma once
 #include <cstdint>
 #include "../notify/tiling.hpp"
-#include "../peer_routes.hpp"
 #include "peer_protocol.hpp"
 #include "aux_pipeline_layout.hpp"
 #include "scale_pipeline_layout.hpp"
@@ -50,7 +49,6 @@ struct DispatchTiling {
     uint32_t rank, world, tokens, topk, rows, address_stride, fp8, hidden;
     uint64_t sync, book, input, output, weights, scales, inbox, inbox_stride, workspace_bytes;
     uint32_t instance_id = 0;
-    PeerRoutes peer_routes{};
 };
 
 // Caller validates bounds before narrowing to this device ABI. All byte

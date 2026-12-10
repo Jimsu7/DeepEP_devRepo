@@ -30,7 +30,7 @@ PYBIND11_MODULE(_C, module)
         const auto* bytes = reinterpret_cast<const uint8_t*>(&uid);
         return std::vector<uint8_t>(bytes, bytes + sizeof(uid));
     });
-    module.attr("dispatch_jit_abi") = 3;
+    module.attr("dispatch_jit_abi") = 2;
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
     module.attr("shmem_dynamic_meta") = true;
     module.def("preload_mesh_dispatch_jit", &deepep::dispatch_jit::preload, py::call_guard<py::gil_scoped_release>());
@@ -97,9 +97,6 @@ PYBIND11_MODULE(_C, module)
              py::arg("udma") = false, py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
              py::call_guard<py::gil_scoped_release>())
         .def("barrier", &deepep::Session::barrier, py::call_guard<py::gil_scoped_release>())
-        .def("query_peer_layers", &deepep::Session::query_peer_layers, py::call_guard<py::gil_scoped_release>())
-        .def("set_peer_routes", &deepep::Session::set_peer_routes, py::arg("enabled"),
-             py::call_guard<py::gil_scoped_release>())
         .def("close", &deepep::Session::close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("instance_id", &deepep::Session::instance_id)
         .def_property_readonly("closed", &deepep::Session::closed)

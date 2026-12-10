@@ -199,17 +199,13 @@ void bind_combine(py::module_& module)
                              int local_rows, int chunk, uintptr_t stream_address) {
         const int hidden = tensors["input"].attr("size")(1).cast<int>();
         auto t = layout(session.rank(), session.world(), tokens, topk, rows, gathered, chunk, hidden);
+        t.instance_id = session.instance_id();
         const uint32_t reuse = tensors.contains("reuse_tokens") ? tensors["reuse_tokens"].cast<uint32_t>() : 0U;
         if (reuse) {
             if (reuse > uint32_t(tokens)) throw std::invalid_argument("Invalid Combine reuse window");
             t = layout(session.rank(), session.world(), tokens, topk, reuse, reuse * topk, chunk, hidden);
             t.expert_row_capacity = rows;
         }
-        t.instance_id = session.instance_id();
-        t.peer_routes = session.peer_routes();
-        // Dynamic returns own the first eight workers. No legacy cross-QP owners
-        // may write to the same queues, even for peers outside the logical group.
-        if (t.peer_routes.enabled) t.num_cross_put_cores = 0U;
         const uint64_t half = session.capacity() / 2U;
         auto* workspace = static_cast<uint8_t*>(session.workspace()) + half;
         if (!session.udma() || ascend_deepep::CombineWorkspaceBytes(t) > half || !stream_address || local_rows < 0 ||
@@ -306,14 +302,11 @@ void bind_combine(py::module_& module)
             input = staged;
         }
         combine_prepare_kernel_do(stream, workspace, reinterpret_cast<uint8_t*>(&t));
-        // The EP8 specialization assumes one private QP0 per remote peer.
-        // The generic kernel also accepts Notify's rank-return row encoding.
-        const bool use_ep8_kernel = ep8_pipeline && !t.peer_routes.enabled;
-        if (use_ep8_kernel && profile) {
+        if (ep8_pipeline && profile) {
             combine_ep8_profile_kernel_do(stream, workspace, input, forward, counts, backward, backward_counts, mask,
                                           ranges, masks, weights, weight_meta, profile, sample, chunk_profile,
                                           peer_profile, reinterpret_cast<uint8_t*>(&t));
-        } else if (use_ep8_kernel) {
+        } else if (ep8_pipeline) {
             combine_ep8_kernel_do(stream, workspace, input, forward, counts, backward, backward_counts, mask, ranges,
                                   masks, weights, weight_meta, reinterpret_cast<uint8_t*>(&t));
         } else if (profile) {

@@ -130,15 +130,6 @@ __simt_vf__ __launch_bounds__(128) inline void CarryForwardPairsVf(__ubuf__ uint
         accumulated[word] = accumulated[first * 2U + word];
 }
 
-// Publish only after the final SO/CQE, separately from relay-ready and credit checkpoints.
-__aicore__ inline void PublishPeerDone(DeepepSecondaryState& s, uint32_t peer, TBuf<QuePosition::VECCALC>& metadata)
-{
-    auto targets = metadata.Get<uint64_t>();
-    targets.SetValue(
-        0U, reinterpret_cast<uint64_t>(aclshmem_ptr(DispatchCompletionFlag(s.completion, s.world, s.rank, 2U), peer)));
-    PublishDispatchCompletionTargets(targets, 1U, s.magic, metadata.GetWithOffset<uint64_t>(4U, 1024U));
-}
-
 // Read each source until the first matching row before waiting. A primary-only
 // source need not publish an early SO; waiting on every forward_counts entry
 // would deadlock. A parked source remembers its tile and is not rescanned
@@ -146,13 +137,13 @@ __aicore__ inline void PublishPeerDone(DeepepSecondaryState& s, uint32_t peer, T
 template <bool Profile, bool Local>
 __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling& t, GM_ADDR forward, GM_ADDR counts,
                                    TBuf<QuePosition::VECCALC>& metadata, TBuf<QuePosition::VECCALC>& staging,
-                                   __ubuf__ uint8_t* wqe, uint32_t assigned_peer = ~0U)
+                                   __ubuf__ uint8_t* wqe)
 {
     if constexpr (!Local) {
-        if (assigned_peer == ~0U && s.core + 1U >= s.lanes) return;
+        if (s.core + 1U >= s.lanes) return;
     }
     const uint32_t lane = Local ? s.rank % 8U : (s.rank % 8U + s.core + 1U) % s.lanes;
-    const uint32_t peer = assigned_peer == ~0U ? s.rank / 8U * 8U + lane : assigned_peer;
+    const uint32_t peer = s.rank / 8U * 8U + lane;
     const uint32_t capacity = t.tokens * t.topk;
     const uint64_t profile = t.profile + uint64_t(s.core) * 256U;
     auto cursors = metadata.GetWithOffset<uint32_t>(s.world, 14336U);
@@ -212,8 +203,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
             const uint32_t bit = 1U << (source % 32U), word = source / 32U;
             if (seen[word] & bit) continue;
             pending = true;
-            bool ready = IsSourceReadyForForwarding(source, GetGroupRankIndex(s.rank, s.world), s.magic,
-                                                    s.dynamic_peers ? 1U : 2U, s.sync);
+            bool ready = IsSourceReadyForForwarding(source, GetGroupRankIndex(s.rank, s.world), s.magic, 2U, s.sync);
             if ((parked[word] & bit) && !ready) continue;
             uint32_t at = cursors.GetValue(source), end = ends.GetValue(source);
             ForwardMetadataCache cache{metadata.GetWithOffset<int32_t>(2U * 128U * 6U, 4416U),
@@ -322,7 +312,12 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
         FinishFmRows(s, peer, wqe);
         DispatchProfileMark<Profile>(profile, 9U);
         aclshmemx_udma_qp_quiet(peer, 0U);
-        PublishPeerDone(s, peer, metadata);
+        // The final SO/CQE completed primary + relay writes on this private SQ.
+        // Publish separately from ready/checkpoint SO sinks; one peer uses UB.
+        auto targets = metadata.Get<uint64_t>();
+        targets.SetValue(0U, reinterpret_cast<uint64_t>(
+                                 aclshmem_ptr(DispatchCompletionFlag(s.completion, s.world, s.rank, 2U), peer)));
+        PublishDispatchCompletionTargets(targets, 1U, s.magic, metadata.GetWithOffset<uint64_t>(4U, 1024U));
         DispatchProfileMark<Profile>(profile, 10U);
         if constexpr (Profile) {
             auto* record = reinterpret_cast<__gm__ uint64_t*>(profile);

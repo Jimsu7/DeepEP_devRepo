@@ -11,15 +11,6 @@ __aicore__ inline void WaitDispatchIncoming(GM_ADDR workspace, const DispatchTil
     // incoming poller. Kernel completion already joins the other AIVs; no
     // additional SyncAll is required and no caller collective is hidden here.
     if (GetBlockIdx() != 7U) return;
-    if (t.peer_routes.enabled) {
-        // One terminal publication per remote sender, including empty peers.
-        for (uint32_t peer = 0U; peer < t.world; ++peer) {
-            if (peer == t.rank) continue;
-            WaitDispatchGeneration(DispatchCompletionFlag(workspace + t.done, t.world, peer, 2U), t.generation, t.rank,
-                                   peer, 2U);
-        }
-        return;
-    }
     const uint32_t local_begin = t.rank / 8U * 8U;
     const uint32_t local_end = local_begin + 8U < t.world ? local_begin + 8U : t.world;
     // Clos QP0/1 cover sources outside this server; FM covers the other local

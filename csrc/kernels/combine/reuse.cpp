@@ -90,13 +90,11 @@ struct Scratch {
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID1);
     }
 
-    __aicore__ inline void Put(GM_ADDR destination, GM_ADDR source, uint32_t bytes, uint32_t peer,
-                               const ascend_deepep::PutCombineTiling& t)
+    __aicore__ inline void Put(GM_ADDR destination, GM_ADDR source, uint32_t bytes, uint32_t peer, uint32_t self)
     {
-        const bool mesh =
-            t.peer_routes.enabled ? ascend_deepep::IsMeshPeer(t.peer_routes, peer) : peer / 8U == t.rank_id / 8U;
-        if (peer == t.rank_id || (mesh && (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE))) {
-            if (peer != t.rank_id) destination = reinterpret_cast<GM_ADDR>(aclshmem_ptr(destination, peer));
+        if (peer == self ||
+            (peer / 8U == self / 8U && (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE))) {
+            if (peer != self) destination = reinterpret_cast<GM_ADDR>(aclshmem_ptr(destination, peer));
             GlobalTensor<uint8_t> src, dst;
             src.SetGlobalBuffer(source);
             dst.SetGlobalBuffer(destination);
@@ -124,7 +122,8 @@ struct Scratch {
         auto* source = workspace + uint64_t(kReturned + t.rank_num) * ascend_deepep::combine_control::kSlotBytes;
         StoreFlag(source, epoch);
         // Put drains payload and flag transfers before their source can be overwritten.
-        Put(workspace + uint64_t(slot) * ascend_deepep::combine_control::kSlotBytes, source, sizeof(uint64_t), peer, t);
+        Put(workspace + uint64_t(slot) * ascend_deepep::combine_control::kSlotBytes, source, sizeof(uint64_t), peer,
+            t.rank_id);
     }
 };
 
@@ -191,7 +190,7 @@ __aicore__ inline void Reuse(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward, 
                 const uint32_t route = ids.GetValue(row);
                 const uint32_t peer = route / (t.token_num * t.weight_topk);
                 s.Put(workspace + t.weight_recv_offset_bytes + uint64_t(route % (t.token_num * t.weight_topk)) * 4U,
-                      weights + uint64_t(row) * 4U, 4U, peer, t);
+                      weights + uint64_t(row) * 4U, 4U, peer, t.rank_id);
             }
         }
     }
@@ -208,7 +207,8 @@ __aicore__ inline void Reuse(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward, 
                         const uint64_t target = b.GetValue(item + 2U);
                         if (uint32_t(target >> 32U) != epoch) break;
                         s.Put(workspace + t.gather_input_offset_bytes + uint64_t(uint32_t(target)) * row_bytes,
-                              input + uint64_t(b.GetValue(item + 1U)) * row_bytes, uint32_t(row_bytes), peer, t);
+                              input + uint64_t(b.GetValue(item + 1U)) * row_bytes, uint32_t(row_bytes), peer,
+                              t.rank_id);
                         ++cursor[lane];
                     }
                     // Empty peers publish too, so sparse routes cannot strand a waiter.
@@ -257,7 +257,7 @@ __aicore__ inline void Reuse(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward, 
                                 : input + uint64_t(f.GetValue(row + 2U)) * row_bytes;
                     s.Put(workspace + t.returned_partial_offset_bytes +
                               (uint64_t(token) * slots + t.rank_id / 8U) * row_bytes,
-                          payload, uint32_t(row_bytes), source, t);
+                          payload, uint32_t(row_bytes), source, t.rank_id);
                     i = f.GetValue(row);
                 }
                 s.Publish(workspace, kReturned + t.rank_id, epoch, source, t);

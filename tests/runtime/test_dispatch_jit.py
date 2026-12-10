@@ -135,7 +135,7 @@ def test_prepare_rejects_unsupported_world_before_sdk_discovery(world):
 
 def test_prepare_only_passes_world_to_native(monkeypatch):
     observed = []
-    module = SimpleNamespace(dispatch_jit_abi=3, prepare_dispatch_jit=observed.append)
+    module = SimpleNamespace(dispatch_jit_abi=2, prepare_dispatch_jit=observed.append)
     monkeypatch.setattr(jit, "initialize", lambda native, root: None)
     assert jit.prepare(module, 128) is None
     assert observed == [128]
@@ -146,7 +146,7 @@ def test_prepare_rejects_an_old_installed_extension(monkeypatch):
         jit, "initialize", lambda native, root: pytest.fail("old extension must fail before SDK discovery")
     )
     with pytest.raises(RuntimeError, match="rebuild the package"):
-        jit.prepare(SimpleNamespace(dispatch_jit_abi=2), 128)
+        jit.prepare(SimpleNamespace(dispatch_jit_abi=1), 128)
 
 
 @pytest.mark.parametrize("message", ["requires at least 64 AIVs", "Bisheng compilation failed"])
@@ -154,7 +154,7 @@ def test_prepare_propagates_native_capacity_or_compile_failure(monkeypatch, mess
     def fail(world):
         raise RuntimeError(message)
 
-    module = SimpleNamespace(dispatch_jit_abi=3, prepare_dispatch_jit=fail)
+    module = SimpleNamespace(dispatch_jit_abi=2, prepare_dispatch_jit=fail)
     monkeypatch.setattr(jit, "initialize", lambda native, root: None)
     with pytest.raises(RuntimeError, match=message):
         jit.prepare(module, 2)

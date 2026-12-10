@@ -232,7 +232,7 @@ def prepare(module, world):
     """Prepare the Mesh HT program for the current process group on this device."""
     if type(world) is not int or world < 2 or world > 512 or world & (world - 1):
         raise ValueError("Dispatch JIT world must be a power of two from 2 to 512")
-    if getattr(module, "dispatch_jit_abi", None) != 3:
-        raise RuntimeError("The installed DeepEP extension lacks Mesh Dispatch JIT ABI 3; rebuild the package")
+    if getattr(module, "dispatch_jit_abi", None) != 2:
+        raise RuntimeError("The installed DeepEP extension lacks Mesh Dispatch JIT ABI 2; rebuild the package")
     initialize(module, _library_root())
     module.prepare_dispatch_jit(world)

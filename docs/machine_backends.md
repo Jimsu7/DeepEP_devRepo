@@ -109,48 +109,26 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 `rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
-传入 EP 组时，`Buffer` 和 `ElasticBuffer` 的选择器用一轮交换收集各 rank
-的后端选择、探测错误和 Linux boot ID。各 rank 核对后端后，用 boot ID 区分
-同机和跨机。同机时沿用原有后端。跨机时按以下规则处理。
+现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
+自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 
-- **Global Clos**：沿用 Direct UDMA，选择器不限制各主机的卡数或 rank 顺序。
-  显式指定 `global_clos` 或 `clos_only` 时直接采用该后端，`auto` 在本机识别一次。
-  两种方式可以混用。各 rank 在同一轮交换中核对后端，选择一致后继续。
-- **Mesh+Clos（Pod）**：自动识别支持 `0x03` 和 `0x07`。
-  显式指定 `machine_type="pod"` 或 `"mesh_clos"` 时，由调用方确认机型。
-  V2 `ElasticBuffer` 在 SHMEM 初始化后查询本 rank 到每个对端的 UDMA QP0 路由。
-  Linux boot ID 只用来区分同机和跨机，无法判断哪两个 rank 可以通过 Mesh 直连。
-  V1 `Buffer` 仍仅支持单域 Mesh+Clos 资源。
-- **Mesh+PCIe**：保持同机限制。
+传入 EP 组时，`Buffer` 和 `ElasticBuffer` 在原有的后端选择交换中一并收集各 rank
+的 Linux boot ID 和接口能力。全组先核对探测结果和后端，再用 boot ID 区分同机与跨机。
+同机沿用原有实现。跨机时按以下规则处理。
 
-显式指定 `machine_type` 时由调用方确认机型，选择器跳过 RootInfo 和板号探测。
-自动识别失败时，传入 EP 组的所有成员都会收到该错误。
-SHMEM 在初始化时根据实际端点和路由判断可达性。
-算子支持的 EP 规模见[ElasticBuffer 说明](elastic.md)。
-Mesh+Clos 保留显式 rank/world_size/MPI 启动方式。没有 EP group 时，
-调用方须保证全体 rank 选择一致。
+- **Global Clos** 沿用 Direct UDMA。
+- **Mesh+Clos（Pod）** 沿用 V2 `ElasticBuffer`。V1 `Buffer` 仅支持单域资源，
+  跨机时在构造前报错。
+- **Mesh+PCIe** 只支持同机，跨机时在构造前报错。
 
-### 跨机 Mesh+Clos 的 HT 调度
+跨机时，`buffer.machine_selection` 增加 `cross_host=True` 和 `ranks_per_host`。
+后者按主机在 EP rank 顺序中首次出现的次序，记录各主机参与的 rank 数。
+例如 `A、B、A、A` 对应 `[3, 1]`。同机或未传入组时不增加这两个字段。
+没有 EP 组时保留原有启动方式，由调用方保证各 rank 选择一致。
 
-每个 rank 调用 `aclshmemx_get_qp_net_layer`，把本端到各 peer 的路由保存在当前会话。
-在锁定的 SDK 中，QP0 的第 0 层表示 Mesh，第 1 层表示 Clos。查询失败或层号未知时，
-各 rank 交换错误后一起退出。成功时，每个 rank 只交换一个判断结果，设备端只需本地路由。
-
-- 若所有方向都满足同一组 `rank // 8` 内走 Mesh、组间走 Clos，保留原有调度。
-  `buffer.machine_selection["peer_schedule"]` 为 `rank_group`。
-- 只要有一个方向不符合上述条件，全组就采用 `dynamic`。HT Dispatch 按实际路由分配
-  隐藏向量发送任务，Mesh 分给多个核，Clos 由一个核依次提交。共享同一发送队列的任务
-  始终由同一个核提交。每个对端只使用 QP0，每个发送方只发布一次最终完成信号。
-  HT Combine 的回传按本端查到的方向分配，Mesh 使用 MTE，Clos 使用 UDMA。
-
-例如 EP16 中两台服务器交错分配 rank。若 SDK 返回 0→1 为 Clos、0→8 为 Mesh，
-rank 0 就按这两条路由发送。原有的八 rank 逻辑分组仍用于去重和归并，
-不改变 EP rank 顺序、专家编号或用户张量。路由随运行时参数传入，不按排列重新编译。
-
-此调度只针对传入 EP 组的跨机 V2 Mesh+Clos 高吞吐路径。Notify、权重、量化比例和
-低时延路径仍使用原有的 MTE 映射机制。查询到 UDMA 路由不能替代对端工作区映射检查。
-
-### Global Clos 的构造示例
+主机分布不代表设备间的实际链路。选择器不重排 rank，也不将跨机 Pod 切换到 Global Clos。
+Mesh+Clos HT 仍按连续 8 个 rank 划分逻辑组。跨机拆组或交错排列能通过后端选择，
+不保证满足原有的队列和内存映射要求。详见 [ElasticBuffer 约束](elastic.md)。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
