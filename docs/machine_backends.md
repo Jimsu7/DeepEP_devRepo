@@ -113,6 +113,8 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 同机时按原有机型选择后端。跨机时先核对全组的后端选择，再按该后端的规则判断。
 
 - **Global Clos**：沿用 Direct UDMA，选择器不限制各主机的卡数或 rank 顺序。
+  显式指定 `global_clos` 或 `clos_only` 时直接采用该后端，`auto` 在本机识别一次。
+  两种方式可以混用。各 rank 在同一轮交换中核对后端，选择一致后继续。
 - **Mesh+Clos（Pod）**：自动识别支持 `0x03` 和 `0x07`。
   显式指定 `machine_type="pod"` 或 `"mesh_clos"` 时，由调用方确认机型。
   V2 `ElasticBuffer` 的每个 rank 对当前物理卡做一次 DCMI SPOD 查询，
@@ -130,9 +132,8 @@ Pod 自动识别沿用上文的文件优先规则，布局检查复用已识别�
 显式指定 Pod 时直接取当前物理卡号并查询位置，跳过 RootInfo 和板号探测。
 通过选路只说明拓扑声明与内核分组相符，实际通信仍须满足对应后端的 SHMEM 映射、链路和算子要求。
 
-可显式设置 `machine_type`。同机或无组时，显式选择跳过自动探测。
-跨机时，显式指定 Global Clos 的成员仍须用原有 RootInfo／板号规则确认机型，
-已自动识别的成员复用原结果。任一成员查询失败时，全组收到错误。
+显式指定 `machine_type` 时，由调用方确认机型。自动识别失败时，
+传入 EP 组的所有成员都会收到该错误。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
 不增加框架进程组，调用方须保证全体 rank 选择一致。

@@ -299,23 +299,6 @@ def gather_records(group, record):
     return group.allgather(record)
 
 
-def _verify_cross_host_global_clos(group, selection, rootinfo_path):
-    """Verify explicitly selected ranks before using Global Clos across hosts."""
-    error = None
-    if selection["source"] == "explicit":
-        try:
-            detected = detect(rootinfo_path)["machine_type"]
-            if detected != "global_clos":
-                error = f"detected {detected}"
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-    # Every rank participates, including those that already ran auto detection.
-    errors = gather_records(group, error)
-    failed = [(rank, e) for rank, e in enumerate(errors) if e is not None]
-    if failed:
-        raise ValueError(f"cross-host EP requires verified global_clos on every rank: {failed}")
-
-
 def _verify_cross_host_pod(group, selection):
     """Match the EP group's rank order to the Mesh domains reported by DCMI."""
     location, error = None, None
@@ -377,11 +360,10 @@ def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_h
                 if not all(r["allow_cross_host_mesh"] for r in records):
                     raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
                 _verify_cross_host_pod(group, result)
-            elif result["machine_type"] == "global_clos":
-                if any(r["selection"]["source"] == "explicit" for r in records):
-                    _verify_cross_host_global_clos(group, result, rootinfo_path)
-            else:
-                raise ValueError(f"cross-host EP does not support mesh_pcie: ranks_per_host={list(counts.values())}")
+            elif result["machine_type"] != "global_clos":
+                raise ValueError(
+                    f"cross-host EP does not support {result['machine_type']}: ranks_per_host={list(counts.values())}"
+                )
     if error:
         raise RuntimeError(error)
     return result

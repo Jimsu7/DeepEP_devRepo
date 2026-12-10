@@ -9,46 +9,43 @@ import pytest
 
 
 def _check_cross_host_global_clos(rank, group):
-    import torch.distributed as dist
     from deep_ep import _machine
 
-    path = f"/test/rank-{rank}.json"
+    valid_path = f"/test/rank-{rank}.json"
+    invalid_path = "/test/invalid.json"
     probes, gathers = [], []
     original_gather = _machine.gather_records
-    peer_kind = "global_clos"
 
     def detect(rootinfo_path):
         probes.append(rootinfo_path)
-        if rank == 1 and peer_kind is None:
+        if rootinfo_path == invalid_path:
             raise ValueError("invalid RootInfo")
-        return {"machine_type": peer_kind if rank == 1 else "global_clos", "source": "rootinfo"}
+        return {"machine_type": "global_clos", "source": "rootinfo"}
 
     def gather(ep_group, record):
-        assert ep_group is group
-        gathers.append(record)
+        gathers.append(ep_group)
         return original_gather(ep_group, record)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_machine, "detect", detect)
         patch.setattr(_machine, "gather_records", gather)
-        for modes, exchanges in [(("auto", "auto"), 1), (("auto", "clos_only"), 2), (("global_clos", "clos_only"), 2)]:
+        for modes in [("auto", "auto"), ("auto", "clos_only"), ("global_clos", "auto"), ("global_clos", "clos_only")]:
             probes.clear()
             gathers.clear()
-            selected = _machine.select(modes[rank], group, path)
+            mode = modes[rank]
+            selected = _machine.select(mode, group, valid_path if mode == "auto" else invalid_path)
             assert selected["machine_type"] == "global_clos"
-            assert probes == [path]
-            assert len(gathers) == exchanges
+            assert probes == ([valid_path] if mode == "auto" else [])
+            assert gathers == [group]
 
-        for peer_kind, detail in [("mesh_clos", "detected mesh_clos"), (None, "invalid RootInfo")]:
-            with pytest.raises(ValueError, match=detail) as error:
-                _machine.select("auto" if rank == 0 else "global_clos", group, path)
-            messages = [None, None]
-            dist.all_gather_object(messages, str(error.value), group=group)
-            assert messages[0] == messages[1]
-            assert "(1," in messages[0]
-
+        gathers.clear()
+        with pytest.raises(RuntimeError, match=r"failed collectively.*\(1, .*invalid RootInfo"):
+            _machine.select("global_clos" if rank == 0 else "auto", group, invalid_path)
+        assert gathers == [group]
+        gathers.clear()
         with pytest.raises(ValueError, match="different machine backends"):
-            _machine.select("mesh_clos" if rank == 0 else "global_clos", group)
+            _machine.select("auto" if rank == 0 else "mesh_clos", group, valid_path)
+        assert gathers == [group]
 
 
 def _selection_worker(rank, store, result_dir):
@@ -105,7 +102,7 @@ def _selection_worker(rank, store, result_dir):
                 assert _machine.select("mesh_clos", solo)["machine_type"] == "mesh_clos"
                 dist.destroy_process_group(solo)
         results.append("placement_scoped_to_ep_group")
-        results.append("cross_host_global_clos_verified")
+        results.append("cross_host_global_clos_selected")
         import deep_ep
         from deep_ep import buffer as legacy
         from deep_ep.buffers import elastic
@@ -202,7 +199,7 @@ def test_two_rank_gloo_selection(tmp_path):
             "peer_error_rejected",
             "collective_order_preserved",
             "placement_scoped_to_ep_group",
-            "cross_host_global_clos_verified",
+            "cross_host_global_clos_selected",
             "legacy_transport_ignored_collectively",
             "card_collective_guards",
         ]
