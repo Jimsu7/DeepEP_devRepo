@@ -86,6 +86,7 @@ void bind_dispatch(py::module_& module)
         auto t = layout(session.rank(), session.world(), tokens, topk, experts, rows, fp8,
                         !tensors["weights"].is_none(), hidden);
         t.instance_id = session.instance_id();
+        t.cross_host_lanes = session.cross_host_lanes();
         auto* workspace = static_cast<uint8_t*>(session.workspace());
         if (!session.udma() || t.workspace_bytes > session.capacity() / 2U || stream_address == 0 || local_rows < 0 ||
             local_rows > rows) {

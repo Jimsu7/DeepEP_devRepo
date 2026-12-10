@@ -60,6 +60,34 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     return {};
 }
 
+// Report local route failures to the EP group before any rank launches a kernel.
+std::string check_split_routes(uint32_t instance, uint32_t rank, uint32_t world, uint32_t lanes, bool combine_only)
+{
+    using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
+    const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
+    if (!get_layer) return "Cannot verify cross-host Clos routes: SHMEM lacks aclshmemx_get_qp_net_layer";
+    if (aclshmemx_instance_ctx_set(instance) != 0) return "Cannot select SHMEM instance for cross-host Clos routes";
+    // Notify and completion flags still use mapped peer memory, even with a Clos payload.
+    auto error = check_peer_access(rank, world, ACLSHMEM_TRANSPORT_MTE);
+    if (!error.empty()) return error;
+    constexpr uint32_t first = ascend_deepep::udma_layout::kSplitPeerQp;
+    for (uint32_t lane = 0; lane < 8U; ++lane) {
+        if (!(lanes & (1U << lane))) continue;
+        const uint32_t peer = rank / 8U * 8U + lane;
+        for (uint32_t qp : {0U, first, first + 1U}) {
+            if (combine_only && qp != 0U) break;
+            aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
+            const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, qp, &layer);
+            if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
+                return "Expected a Clos route from rank " + std::to_string(rank) + " to peer " + std::to_string(peer) +
+                       " on QP " + std::to_string(qp) + " (status=" + std::to_string(status) +
+                       ", layer=" + std::to_string(layer) + ")";
+            }
+        }
+    }
+    return {};
+}
+
 SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
                                    bool megamoe_train)
 {
@@ -87,14 +115,16 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, const std::vector<uint32_t>& host_ids)
     : Session(rank, size, bytes, endpoint, timeout,
-              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes)
+              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes,
+              host_ids)
 {
 }
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
-                 const SessionOptions& options, const std::vector<uint8_t>& uid_bytes)
+                 const SessionOptions& options, const std::vector<uint8_t>& uid_bytes,
+                 const std::vector<uint32_t>& host_ids)
 {
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
@@ -117,8 +147,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : (megamoe_train ? 1024 : 512)) ||
         (!megamoe && !megamoe_train && (size & (size - 1))) || rank < 0 || rank >= size || bytes < alignment ||
-        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 ||
-        timeout > 3600 || (megamoe && mpi) ||
+        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 || timeout > 3600 || (megamoe && mpi) ||
         (!mpi && uid_bytes.empty() &&
          (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
           endpoint.find('\0') != std::string::npos))) {
@@ -128,6 +157,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     peer_table_ = udma && !megamoe;
     if (peer_table_ && (size < 2 || size > 512 || (size & (size - 1)))) {
         throw std::invalid_argument("peer-table requires EP2/4/8/16/32/64/128/256/512");
+    }
+    shared_jetty_ = udma && !options.dedicated_peer_qp;
+    if (!host_ids.empty()) {
+        if (!peer_table_ || host_ids.size() != static_cast<size_t>(size))
+            throw std::invalid_argument("host_ids requires one ID per Mesh+Clos UDMA rank");
+        // Jetty sharing is a group-wide SDK setting. Each rank needs only its own eight-lane mask.
+        for (int peer = 0; peer < size; ++peer) {
+            if (host_ids[peer] != host_ids[peer / 8 * 8]) shared_jetty_ = false;
+            if (peer / 8 == rank / 8 && host_ids[peer] != host_ids[rank]) cross_host_lanes_ |= 1U << (peer % 8);
+        }
     }
     InstanceLock guard(instance_mutex());
     if ((megamoe || megamoe_train || mpi) && deepep_has_instances())
@@ -169,8 +208,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     }
 #ifdef shmem_config_state_t
     if (udma) {
-        attr.runtime_config.udma_shared_jetty =
-            options.dedicated_peer_qp ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED;
+        attr.runtime_config.udma_shared_jetty = shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
     }
 #endif
     int32_t device = -1;
@@ -178,6 +216,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
            << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+    if (!shared_jetty_)
+        for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
@@ -192,20 +232,19 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                 check(set_masks(nullptr, 0U), "aclshmemx_set_udma_peer_qp_masks(clear, MegaMoE)");
             }
         } else if (udma && first) {
-            // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
-            // Serialized operators reuse the bank, not concurrent SQ writers.
-            // The pinned SDK shares Clos SQs across peers; MESH routes are separate.
+            // Dispatch and Combine reuse the bank on the ordered stream. A split
+            // Mesh needs independent queues for peers that share a Clos endpoint.
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
                   "aclshmemx_set_qp_num");
 #ifndef shmem_config_state_t
-            check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, true), "aclshmemx_set_shared_jetty");
+            check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_), "aclshmemx_set_shared_jetty");
 #endif
             std::vector<uint64_t> masks;
             if (dense != "1") {
                 masks.resize(size);
                 for (int peer = 0; peer < size; ++peer)
                     masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
-                                               : udma_admission::PeerMask(rank, peer, size);
+                                               : udma_admission::PeerMask(rank, peer, size, cross_host_lanes_);
             }
             if (set_masks) {
                 check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
@@ -249,6 +288,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
+        if (!host_ids.empty() && !shared_jetty_ && peer_access_error_.empty())
+            peer_access_error_ = check_split_routes(instance_id_, rank, size, cross_host_lanes_, combine_only);
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
         rank_ = rank;

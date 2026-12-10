@@ -3,20 +3,27 @@
 // Link-time SDK doubles test ownership decisions, never ABI/device support.
 #include "runtime/session.hpp"
 #include "runtime/instances.hpp"
+#include "runtime/udma_peer_masks.hpp"
 #include <array>
 #include <memory>
 #include "host/init/shmem_host_init.h"
+#include "host_device/shmem_common_types.h"
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+aclshmem_device_host_state_t g_state{};
 namespace {
+std::array<uint64_t, 512> transports{};
 int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, memsets = 0;
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+bool shared_jetty = true;
+std::vector<uint64_t> masks;
+std::vector<std::pair<int, uint32_t>> route_queries;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
 int storage[128]{}, context_token = 0, another_context = 0;
@@ -154,6 +161,15 @@ int aclshmemx_init_status()
 int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 {
     aclshmemx_instance_ctx_set(attr->instance_id);
+    transports.fill(ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA);
+    if (fault == "no-mapping") transports[1] = ACLSHMEM_TRANSPORT_UDMA;
+    g_state = {attr->my_pe, attr->n_pes, transports.data()};
+#ifdef TEST_SHMEM_RUNTIME_CONFIG
+    if (qp_count) {
+        assert(attr->runtime_config.udma_shared_jetty != 0);
+        shared_jetty = attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED;
+    }
+#endif
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
     if (init_status == 0) {
@@ -163,7 +179,29 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 }
 int aclshmemx_set_shared_jetty(data_op_engine_type_t engine, bool enabled)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && enabled);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && initialized == 0);
+    shared_jetty = enabled;
+    return 0;
+}
+// The Notify mask tests embed this file and supply their own optional SDK symbol.
+#ifdef TEST_SPLIT_PEER_MASKS
+extern "C" int aclshmemx_set_udma_peer_qp_masks(const uint64_t* values, uint32_t count)
+{
+    assert(initialized == 0 && qp_count == 32);
+    masks.clear();
+    if (count) masks.assign(values, values + count);
+    return 0;
+}
+#endif
+extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t engine, int peer, uint32_t qp,
+                                          aclshmemx_net_layer_t* layer)
+{
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && initialized == 2 && !shared_jetty);
+    assert(masks.empty() || (masks.at(peer) & (1ULL << qp)));
+    route_queries.emplace_back(peer, qp);
+    if (fault == "query" && qp == 16) return -3;
+    if (fault == "unset" && qp == 17) return 0;
+    *layer = fault == "mesh" && qp == 0 ? ACLSHMEM_NET_LAYER_0 : ACLSHMEM_NET_LAYER_1;
     return 0;
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
@@ -240,12 +278,96 @@ extern "C" void deepep_instance_sync_do(void*, uint32_t id, uint64_t, bool)
     ++barriers;
 }
 
+void test_split_mesh(bool missing_symbol)
+{
+    const char* addr = "tcp://127.0.0.1:19091";
+    auto open = [&](int rank, const std::vector<uint32_t>& hosts, bool combine_only = false) {
+        route_queries.clear();
+        return deepep::Session(rank, expected_world, expected_bytes, addr, 30, true, false, false, combine_only, false,
+                               {}, false, hosts);
+    };
+    if (missing_symbol) {
+        auto split = open(0, {0, 1});
+        assert(!split.shared_jetty() && !shared_jetty && !split.sparse_qp_enabled());
+        assert(split.peer_access_error().find("aclshmemx_get_qp_net_layer") != std::string::npos);
+        split.close();
+        auto local = open(0, {});
+        assert(local.shared_jetty() && shared_jetty && local.peer_access_error().empty());
+        local.close();
+        return;
+    }
+    unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+    fails([&] { open(0, {0}); });
+    fails([&] {
+        deepep::Session s(0, 2, expected_bytes, addr, 30, false, false, false, false, false, {}, false, {0, 1});
+    });
+    assert(!deepep_has_instances() && allocations == 0);
+    // A split anywhere in the EP group requires private queues on all ranks.
+    for (const std::vector<uint32_t>& hosts :
+         std::vector<std::vector<uint32_t>>{{0, 1},
+                                            {0, 1, 2, 0},
+                                            {0, 0, 0, 0, 1, 1, 1, 1},
+                                            {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+                                            {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 2, 2, 2, 2}}) {
+        expected_world = static_cast<int>(hosts.size());
+        for (int rank = 0; rank < expected_world; ++rank) {
+            for (bool combine_only : {false, true}) {
+                auto s = open(rank, hosts, combine_only);
+                assert(!s.shared_jetty() && !shared_jetty && s.sparse_qp_enabled() && qp_count == 32);
+                assert(s.peer_access_error().empty() && masks.size() == hosts.size());
+                uint32_t lanes = 0;
+                std::vector<std::pair<int, uint32_t>> expected;
+                for (int peer = 0; peer < expected_world; ++peer) {
+                    auto mask = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, expected_world)
+                                             : deepep::udma_admission::PeerMask(rank, peer, expected_world);
+                    if (rank / 8 == peer / 8 && hosts[rank] != hosts[peer]) {
+                        lanes |= 1U << (peer % 8);
+                        expected.emplace_back(peer, 0);
+                        if (!combine_only) {
+                            mask |= 3ULL << 16;
+                            expected.emplace_back(peer, 16);
+                            expected.emplace_back(peer, 17);
+                        }
+                    }
+                    assert(masks[peer] == mask);
+                }
+                assert(s.cross_host_lanes() == lanes && route_queries == expected);
+                s.close();
+            }
+        }
+    }
+    auto local = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1});
+    assert(local.shared_jetty() && shared_jetty && route_queries.empty() && !local.cross_host_lanes());
+    local.close();
+    // The two layouts look identical to rank zero but need different QP masks elsewhere.
+    auto first = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2});
+    fails([&] { open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2}); });
+    first.close();
+    expected_world = 2;
+    fault = "no-mapping";
+    auto unmapped = open(0, {0, 1});
+    assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+    assert(route_queries.empty());
+    unmapped.close();
+    for (const auto* error : {"query", "unset", "mesh"}) {
+        fault = error;
+        auto s = open(0, {0, 1});
+        assert(s.peer_access_error().find("peer 1") != std::string::npos);
+        s.close();
+    }
+    assert(!deepep_has_instances());
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
-    // These SDK doubles intentionally exercise the explicit dense compatibility path.
+    // Most lifecycle cases exercise the explicit dense compatibility path.
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
+    if (mode == "split-mesh" || mode == "split-no-query") {
+        test_split_mesh(mode == "split-no-query");
+        return 0;
+    }
     auto create = []() { return deepep::Session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30); };
     if (mode.rfind("multi-", 0) == 0 || mode == "instance-limit") {
         auto a = create();
@@ -368,7 +490,7 @@ int main(int argc, char** argv)
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "udma") {
         deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
-        assert(session.udma() && qp_count == 32);
+        assert(session.udma() && qp_count == 32 && session.shared_jetty() && shared_jetty);
         session.close();
         assert(!deepep::Session::busy());
     } else if (mode == "megamoe-train") {

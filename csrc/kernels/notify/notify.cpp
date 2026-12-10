@@ -1707,7 +1707,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
-                forward_plan);
+                forward_plan, t.cross_host_lanes);
         } else if (cache_forward) {
             asc_vf_call<NotifyDispatchRowsVf<false, CoreCount, true>>(
                 dim3(128), meta, hist, local_segments, gateways, bases,
@@ -1715,7 +1715,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
-                forward_plan);
+                forward_plan, t.cross_host_lanes);
         } else {
             asc_vf_call<NotifyDispatchRowsVf<false, CoreCount>>(
                 dim3(128), meta, hist, local_segments, gateways, bases,
@@ -1723,7 +1723,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
-                forward_plan);
+                forward_plan, t.cross_host_lanes);
         }
         SetFlag<HardEvent::V_S>(EVENT_ID2);
         WaitFlag<HardEvent::V_S>(EVENT_ID2);
@@ -1822,7 +1822,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
-                forward_plan);
+                forward_plan, t.cross_host_lanes);
         } else {
             asc_vf_call<NotifyDispatchRowsVf<true, CoreCount>>(
                 dim3(128), meta, hist, local_segments, gateways, bases,
@@ -1830,7 +1830,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
                 reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
-                forward_plan);
+                forward_plan, t.cross_host_lanes);
         }
         SetFlag<HardEvent::V_S>(EVENT_ID2);
         WaitFlag<HardEvent::V_S>(EVENT_ID2);

@@ -6,6 +6,7 @@ products do not silently select an algorithm. Physical IDs are never EP ranks.
 
 import ctypes
 from collections import Counter
+from contextvars import ContextVar
 import hashlib
 import json
 import inspect
@@ -269,11 +270,23 @@ def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_h
                 raise ValueError(f"cross-host EP does not support mesh_pcie: ranks_per_host={list(counts.values())}")
             if kind == "mesh_clos" and not all(r["allow_cross_host_mesh"] for r in records):
                 raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
-            # Host placement does not determine Mesh or Clos links.
             result = {**result, "cross_host": True, "ranks_per_host": list(counts.values())}
+            if kind == "mesh_clos" and any(r["host"] != records[i // 8 * 8]["host"] for i, r in enumerate(records)):
+                # Preserve EP rank order. Counts alone cannot distinguish interleaved ranks.
+                ids = {host: i for i, host in enumerate(counts)}
+                result["rank_hosts"] = tuple(ids[r["host"]] for r in records)
     if error:
         raise RuntimeError(error)
     return result
+
+
+# Keep the EP placement local to this construction, including nested Buffer creation.
+_MESH_PLACEMENT = ContextVar("mesh_placement", default=(None, ()))
+
+
+def mesh_host_ids(group):
+    owner, hosts = _MESH_PLACEMENT.get()
+    return hosts if group is owner else ()
 
 
 class MachineSelector(type):
@@ -314,7 +327,11 @@ class MachineSelector(type):
             else:
                 # The constructor's compatibility wrapper handles both naming
                 # styles; selection does not reinterpret values or defaults.
-                result = super().__call__(*args, **options)
+                token = _MESH_PLACEMENT.set((group, selection.get("rank_hosts", ())))
+                try:
+                    result = super().__call__(*args, **options)
+                finally:
+                    _MESH_PLACEMENT.reset(token)
         result.machine_type = selection["machine_type"]
         result.machine_selection = selection
         return result

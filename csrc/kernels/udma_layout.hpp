@@ -10,6 +10,9 @@ namespace ascend_deepep::udma_layout {
 constexpr uint32_t kDispatchOwners = 8U;
 constexpr uint32_t kCombineOwners = 16U;
 constexpr uint32_t kQpCount = 2U * kCombineOwners;
+// Dispatch uses the next free pair for cross-host peers in the same logical Mesh.
+constexpr uint32_t kSplitPeerQp = 2U * kDispatchOwners;
+static_assert(kSplitPeerQp + 1U < kQpCount);
 
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 __aicore__ inline uint32_t CrossQp(uint32_t owner, uint32_t lane)

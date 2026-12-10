@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
+from ._machine import gather_records, mesh_host_ids
 from ._native import npu_api, require_native
 from ._store import StoreGroup
 
@@ -300,24 +301,33 @@ class Runtime:
             self.notify_failed = False
             self.notify_inflight = None
             self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            hosts = mesh_host_ids(group) if udma and group is not None else ()
+            placement = (hosts,) if hosts else ()
             self.native = (
                 native.create_combine_runtime(
-                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid
+                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid, *placement
                 )
                 if combine_only
                 else native.create_mpi_runtime(rank, size, capacity, timeout, use_1g_huge_pages)
                 if bootstrap == "mpi"
                 else (
-                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid)
+                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid, *placement)
                     if not megamoe
                     else factory(rank, size, capacity, address, timeout)
                 )
             )
             _OWNERS.add(self)
             peer_error = getattr(self.native, "peer_access_error", "")
-            if peer_error:
+            try:
+                if hosts:
+                    # Even ranks in intact groups must see a split peer's admission failure.
+                    errors = gather_records(group, peer_error)
+                    peer_error = next((f"EP rank {i}: {err}" for i, err in enumerate(errors) if err), "")
+                if peer_error:
+                    raise RuntimeError(peer_error)
+            except Exception:
                 self.close()
-                raise RuntimeError(peer_error)
+                raise
             if capacity == 8 << 30 and ll_world:
                 # LL peers must finish initialization before any payload writes.
                 self.native.barrier()

@@ -8,6 +8,17 @@ constexpr int ACLSHMEM_STATUS_NOT_INITIALIZED = 0;
 constexpr int ACLSHMEM_DATA_OP_MTE = 1;
 constexpr int ACLSHMEM_DATA_OP_UDMA = 8;
 using data_op_engine_type_t = int;
+enum aclshmemx_net_layer_t : uint32_t {
+    ACLSHMEM_NET_LAYER_0 = 0U,
+    ACLSHMEM_NET_LAYER_1 = 1U,
+    ACLSHMEM_NET_LAYER_DEFAULT = 0xffffffffU,
+};
+extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t, int, uint32_t, aclshmemx_net_layer_t*);
+#ifdef TEST_SHMEM_RUNTIME_CONFIG
+#define shmem_config_state_t int
+constexpr int ACLSHMEM_CONFIG_ENABLED = 1;
+constexpr int ACLSHMEM_CONFIG_DISABLED = 2;
+#endif
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;
@@ -15,6 +26,11 @@ struct aclshmemx_uniqueid_t {
     char bytes[128]{};
 };
 struct aclshmemx_init_attr_t {
+#ifdef TEST_SHMEM_RUNTIME_CONFIG
+    struct {
+        int udma_shared_jetty = 0;
+    } runtime_config;
+#endif
     uint64_t instance_id = 0;
     int my_pe = 0;
     int n_pes = 0;

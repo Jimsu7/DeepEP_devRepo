@@ -96,20 +96,21 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
 
 
 @pytest.mark.parametrize(
-    "hosts,counts",
+    "hosts,counts,rank_hosts",
     [
-        ("AAAABBBB", [4, 4]),
-        ("AB" * 8, [8, 8]),
-        ("A" * 8 + "B" * 5 + "C" * 3, [8, 5, 3]),
-        ("A" * 16 + "B" * 16, [16, 16]),
-        ("BCABACBB", [4, 2, 2]),
+        ("AAAABBBB", [4, 4], (0,) * 4 + (1,) * 4),
+        ("AB" * 8, [8, 8], (0, 1) * 8),
+        ("A" * 8 + "B" * 5 + "C" * 3, [8, 5, 3], (0,) * 8 + (1,) * 5 + (2,) * 3),
+        ("A" * 16 + "B" * 16, [16, 16], None),
+        ("BCABACBB", [4, 2, 2], (0, 1, 2, 0, 2, 1, 0, 0)),
     ],
 )
-def test_cross_host_pod_keeps_backend_for_any_rank_order(monkeypatch, ep_group, hosts, counts):
+def test_cross_host_pod_keeps_backend_for_any_rank_order(monkeypatch, ep_group, hosts, counts, rank_hosts):
     group = ep_group(hosts)
     gather = Mock(wraps=_machine.gather_records)
     monkeypatch.setattr(_machine, "gather_records", gather)
     selection = _machine.select("pod", group)
+    assert selection.pop("rank_hosts", None) == rank_hosts
     assert selection == {
         "machine_type": "mesh_clos",
         "source": "explicit",
@@ -187,3 +188,57 @@ def test_v1_keyword_mpi_comm_uses_the_same_host_check(monkeypatch, ep_group):
     for api in (deep_ep.Buffer, CustomBuffer):
         with pytest.raises(ValueError, match="cross-host EP.*V1"):
             api(None, comm=ep_group("AB"), machine_type="mesh_clos")
+
+
+@pytest.mark.parametrize("combine_only", [False, True])
+@pytest.mark.parametrize("host_layout,route_error", [("AAAA", ""), ("ABAC", ""), ("A" * 8 + "BC" * 4, "missing Clos")])
+def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, host_layout, route_error):
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+    from types import SimpleNamespace
+    import deep_ep
+    from deep_ep import _runtime
+    from deep_ep.backends.mesh_clos import elastic
+
+    group = ep_group(host_layout)
+    world = len(host_layout)
+    close = Mock()
+    runtime = Mock(return_value=SimpleNamespace(peer_access_error="", close=close))
+    combine = Mock(return_value=runtime.return_value)
+    native = SimpleNamespace(
+        next_instance_id=lambda: 0,
+        instance_unique_id=lambda: [0] * 128,
+        runtime_busy=lambda: False,
+        Runtime=runtime,
+        create_combine_runtime=combine,
+    )
+    for module in (sys.modules[deep_ep.ElasticBuffer.__module__], elastic, _runtime):
+        monkeypatch.setattr(module, "require_native", lambda _: native)
+    monkeypatch.setattr(_runtime, "rank_and_world", lambda *args: (0, world))
+    monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:18181")
+    monkeypatch.setattr(_runtime, "_OWNERS", set())
+    monkeypatch.setattr(_runtime, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0, Stream=Mock()))
+    monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(dist, "all_gather", lambda peers, local, group: [peer.copy_(local) for peer in peers])
+    monkeypatch.setattr(dist, "all_gather_object", lambda out, value, group: out.__setitem__(0, value))
+    admission = Mock(return_value=[""] * (world - 1) + [route_error])
+    monkeypatch.setattr(_runtime, "gather_records", admission)
+    args = dict(group=group, machine_type="pod", num_bytes=2 << 20, explicitly_destroy=True, combine_only=combine_only)
+    if route_error:
+        # This rank's own logical Mesh is intact. A failure elsewhere must still close it.
+        with pytest.raises(RuntimeError, match="EP rank 15: missing Clos"):
+            deep_ep.ElasticBuffer(**args)
+    else:
+        buffer = deep_ep.ElasticBuffer(**args)
+        buffer.destroy()
+    call = combine if combine_only else runtime
+    call.assert_called_once()
+    if host_layout == "AAAA":
+        assert len(call.call_args.args) == 8
+        admission.assert_not_called()
+    else:
+        assert call.call_args.args[8] == tuple(ord(host) - ord("A") for host in host_layout)
+        admission.assert_called_once_with(group, "")
+    assert _machine.mesh_host_ids(group) == ()
+    assert not _runtime._OWNERS
+    close.assert_called_once()
