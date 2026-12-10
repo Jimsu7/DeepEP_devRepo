@@ -35,7 +35,9 @@ def test_single_host_preserves_selection(monkeypatch, ep_group, kind, automatic)
     group = ep_group("A" * 8)
     monkeypatch.setattr(_machine, "pod_location", lambda _: pytest.fail("unexpected single-host SPOD query"))
     local = {"machine_type": kind, "source": "rootinfo", "physical_device": 5}
-    monkeypatch.setattr(_machine, "detect", lambda _: local if automatic else pytest.fail("unexpected detection"))
+    monkeypatch.setattr(
+        _machine, "_detect_local", lambda _: (local, None) if automatic else pytest.fail("unexpected detection")
+    )
     expected = local if automatic else {"machine_type": kind, "source": "explicit"}
     assert _machine.select("auto" if automatic else kind, group) == expected
 
@@ -47,7 +49,9 @@ def test_single_host_preserves_selection(monkeypatch, ep_group, kind, automatic)
 )
 def test_cross_host_mesh_pcie_is_rejected(monkeypatch, ep_group, automatic, hosts, counts):
     group = ep_group(hosts)
-    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "mesh_pcie", "source": "rootinfo"})
+    monkeypatch.setattr(
+        _machine, "_detect_local", lambda _: ({"machine_type": "mesh_pcie", "source": "rootinfo"}, None)
+    )
     with pytest.raises(ValueError, match="cross-host EP") as error:
         _machine.select("auto" if automatic else "mesh_pcie", group)
     assert f"ranks_per_host={counts}" in str(error.value)
@@ -86,18 +90,20 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
         if mode != "auto":
             pytest.fail("explicit backend triggered auto detection")
         probes.append("detect")
-        return {"machine_type": "mesh_clos", "source": "dcmi_board_rule", "physical_device": 5, "board": board}
+        return {"machine_type": "mesh_clos", "source": "dcmi_board_rule", "physical_device": 5, "board": board}, 2
 
     public = deep_ep.ElasticBuffer
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
-    monkeypatch.setattr(_machine, "detect", detect)
+    monkeypatch.setattr(_machine, "_detect_local", detect)
     monkeypatch.setattr(_machine, "physical_device", lambda: probes.append("physical_device") or 7)
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected extra board query"))
-    monkeypatch.setattr(_machine, "pod_location", lambda physical: probes.append(physical) or locations[0])
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: pytest.fail("unexpected extra board query"))
+    monkeypatch.setattr(
+        _machine, "pod_location", lambda physical, *, logical=None: probes.append((physical, logical)) or locations[0]
+    )
     monkeypatch.setattr(public.__bases__[0], "__init__", lambda self, *args, **kw: calls.append((args, kw)))
     buffer = public(group, machine_type=mode)
     assert calls == [((group,), {})]
-    assert probes == (["detect", 5] if mode == "auto" else ["physical_device", 7])
+    assert probes == (["detect", (5, 2)] if mode == "auto" else ["physical_device", (7, None)])
     assert buffer.machine_type == "mesh_clos"
 
 
@@ -113,9 +119,11 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
 def test_cross_host_pod_rejects_incompatible_placement(monkeypatch, ep_group, board, locations, reason):
     group = ep_group([server for _, server in locations], locations)
     local = {"machine_type": "mesh_clos", "source": "rootinfo", "physical_device": 3, "board": board}
-    monkeypatch.setattr(_machine, "detect", lambda _: local)
+    monkeypatch.setattr(_machine, "_detect_local", lambda _: (local, 0))
     monkeypatch.setattr(
-        _machine, "pod_location", lambda _: locations[0] if board == 0x03 else pytest.fail("queried SPOD")
+        _machine,
+        "pod_location",
+        lambda _, *, logical: locations[0] if board == 0x03 and logical == 0 else pytest.fail("queried SPOD"),
     )
     with pytest.raises(ValueError, match=f"cross-host EP.*{reason}"):
         _machine.select("auto", group)
@@ -130,7 +138,9 @@ def test_cross_host_global_clos_constructs_udma_backend(monkeypatch, ep_group, a
     public = getattr(deep_ep, api_name)
     group = ep_group(hosts)
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
-    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "global_clos", "source": "rootinfo"})
+    monkeypatch.setattr(
+        _machine, "_detect_local", lambda _: ({"machine_type": "global_clos", "source": "rootinfo"}, None)
+    )
 
     class Backend:
         def __init__(self, *args, **kwargs):

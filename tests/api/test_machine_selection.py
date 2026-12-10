@@ -53,14 +53,14 @@ def test_incomplete_or_ambiguous_evidence_is_rejected(fault):
 
 
 def test_override_needs_no_runtime_or_rootinfo(monkeypatch):
-    monkeypatch.setattr(_machine, "detect", lambda _: pytest.fail("unexpected detection"))
+    monkeypatch.setattr(_machine, "_detect_local", lambda _: pytest.fail("unexpected detection"))
     assert _machine.select("global_clos")["source"] == "explicit"
     assert _machine.select("mesh_clos")["source"] == "explicit"
 
 
 @pytest.mark.parametrize("old,new", [("pod", "mesh_clos"), ("clos_only", "global_clos"), ("card_4pmesh", "mesh_pcie")])
 def test_legacy_machine_names_are_input_only_aliases(monkeypatch, old, new):
-    monkeypatch.setattr(_machine, "detect", lambda _: pytest.fail("explicit alias must not probe"))
+    monkeypatch.setattr(_machine, "_detect_local", lambda _: pytest.fail("explicit alias must not probe"))
     assert _machine.select(old) == _machine.select(new) == {"machine_type": new, "source": "explicit"}
     assert old not in _machine.KINDS
 
@@ -80,7 +80,7 @@ def test_consensus_rejects_mixed_backends_and_local_errors(monkeypatch):
     monkeypatch.setitem(sys.modules, "mpi4py.MPI", SimpleNamespace(Comm=Group))
     with pytest.raises(ValueError, match="different"):
         _machine.select("mesh_clos", Group())
-    monkeypatch.setattr(_machine, "detect", lambda _: (_ for _ in ()).throw(ValueError("bad topology")))
+    monkeypatch.setattr(_machine, "_detect_local", lambda _: (_ for _ in ()).throw(ValueError("bad topology")))
     with pytest.raises(RuntimeError, match="collectively"):
         _machine.select("auto", Group())
 
@@ -114,7 +114,7 @@ def test_unrelated_allgather_object_is_rejected(monkeypatch):
     assert "mpi4py.MPI" not in sys.modules
 
 
-@pytest.mark.parametrize("query", [_machine.board_id, _machine.pod_location])
+@pytest.mark.parametrize("query", [_machine.board_id, _machine._board_and_logical, _machine.pod_location])
 def test_driver_timeout_is_not_retried(monkeypatch, query):
     calls = []
 
@@ -130,7 +130,7 @@ def test_driver_timeout_is_not_retried(monkeypatch, query):
 
 def test_explicit_missing_rootinfo_does_not_use_known_board(monkeypatch, tmp_path):
     monkeypatch.setattr(_machine, "physical_device", lambda: 0)
-    monkeypatch.setattr(_machine, "board_id", lambda _: 0x46)
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: (0x46, 0))
     # Explicit absent files are errors, never silently replaced by board guesses.
     with pytest.raises(RuntimeError, match="explicit rootinfo"):
         _machine.select("auto", rootinfo_path=tmp_path / "absent")
@@ -149,7 +149,7 @@ def default_rootinfo(monkeypatch, tmp_path):
 )
 def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo, board, expected):
     queries = []
-    monkeypatch.setattr(_machine, "board_id", lambda physical: queries.append(physical) or board)
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda physical: queries.append(physical) or (board, 0))
     assert _machine.detect_physical(13) == {
         "machine_type": expected,
         "source": "dcmi_board_rule",
@@ -161,7 +161,7 @@ def test_missing_default_rootinfo_uses_board_rule(monkeypatch, default_rootinfo,
 
 @pytest.mark.parametrize("board", [0x44, 0x2D, 0xFF])
 def test_missing_default_rootinfo_rejects_unsupported_board(monkeypatch, default_rootinfo, board):
-    monkeypatch.setattr(_machine, "board_id", lambda _: board)
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: (board, 0))
     with pytest.raises(ValueError, match="no validated rule"):
         _machine.detect_physical(0)
 
@@ -170,7 +170,7 @@ def test_missing_default_rootinfo_rejects_unsupported_board(monkeypatch, default
 def test_existing_default_rootinfo_never_falls_back_to_board(monkeypatch, default_rootinfo, invalid):
     source = write_clos_files(default_rootinfo.parent)
     default_rootinfo.write_bytes(b"invalid JSON" if invalid else source.read_bytes())
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("file must take precedence"))
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: pytest.fail("file must take precedence"))
     if invalid:
         with pytest.raises(json.JSONDecodeError):
             _machine.detect_physical(0)
@@ -186,7 +186,7 @@ def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_roo
     entry = getattr(deep_ep, api)
     monkeypatch.setattr(sys.modules[entry.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "physical_device", lambda: 13)
-    monkeypatch.setattr(_machine, "board_id", lambda _: board)
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: (board, 0))
     calls = []
 
     class Backend:
@@ -269,7 +269,7 @@ def test_runtime_detection_delegates_to_physical_probe(monkeypatch):
 
 @pytest.mark.parametrize("physical", [-1, 2**32, True, "0", None])
 def test_physical_probe_rejects_invalid_ids_before_queries(monkeypatch, physical):
-    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected driver query"))
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: pytest.fail("unexpected driver query"))
     with pytest.raises(ValueError, match="physical device"):
         _machine.detect_physical(physical)
 
@@ -295,7 +295,7 @@ def write_clos_files(tmp_path, kind="clos"):
 def test_pod_rootinfo_retains_verified_board_for_placement(monkeypatch, tmp_path, board):
     rootinfo = write_clos_files(tmp_path, "mesh_clos")
     queries = []
-    monkeypatch.setattr(_machine, "board_id", lambda physical: queries.append(physical) or board)
+    monkeypatch.setattr(_machine, "_board_and_logical", lambda physical: queries.append(physical) or (board, 0))
     selection = _machine.detect_physical(0, rootinfo)
     assert (selection["source"], selection["machine_type"], selection["board"]) == ("rootinfo", "mesh_clos", board)
     assert queries == [0]

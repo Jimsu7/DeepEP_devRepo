@@ -20,14 +20,14 @@ def _check_cross_host_global_clos(rank, group):
         probes.append(rootinfo_path)
         if rootinfo_path == invalid_path:
             raise ValueError("invalid RootInfo")
-        return {"machine_type": "global_clos", "source": "rootinfo"}
+        return {"machine_type": "global_clos", "source": "rootinfo"}, None
 
     def gather(ep_group, record):
         gathers.append(ep_group)
         return original_gather(ep_group, record)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_machine, "detect", detect)
+        patch.setattr(_machine, "_detect_local", detect)
         patch.setattr(_machine, "gather_records", gather)
         for modes in [("auto", "auto"), ("auto", "clos_only"), ("global_clos", "auto"), ("global_clos", "clos_only")]:
             probes.clear()
@@ -61,7 +61,7 @@ def _selection_worker(rank, store, result_dir):
             assert _machine.select(kind, group)["machine_type"] == kind
             assert _machine.select(alias if rank == 0 else kind, group)["machine_type"] == kind
             results.append(kind)
-        _machine.detect = lambda _: {"machine_type": "global_clos", "source": "test"}
+        _machine._detect_local = lambda _: ({"machine_type": "global_clos", "source": "test"}, None)
         assert _machine.select("auto", group)["machine_type"] == "global_clos"
         results.append("auto")
         with pytest.raises(ValueError, match="different machine backends"):
@@ -81,15 +81,16 @@ def _selection_worker(rank, store, result_dir):
 
             def detect_pod(_):
                 assert rank == 0, "explicit rank ran detection"
-                return pod
+                return pod, 6
 
-            patch.setattr(_machine, "detect", detect_pod)
+            patch.setattr(_machine, "_detect_local", detect_pod)
             patch.setattr(_machine, "physical_device", lambda: rank)
             with pytest.raises(ValueError, match="cross-host EP.*V1"):
                 _machine.select("mesh_clos", group, allow_cross_host_mesh=rank == 0)
 
-            def query_pod(physical):
-                if physical == 1:
+            def query_pod(physical, *, logical=None):
+                assert (physical, logical) == ((0, 6) if rank == 0 else (1, None))
+                if rank == 1:
                     raise OSError("SPOD query failed")
                 return (12, 20)
 

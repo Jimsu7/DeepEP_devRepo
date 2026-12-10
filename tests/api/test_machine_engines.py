@@ -78,9 +78,9 @@ def test_machine_fixes_engine_before_bootstrap(
 
     def detect(_):
         detections.append(True)
-        return {"machine_type": machine, "source": "test"}
+        return {"machine_type": machine, "source": "test"}, None
 
-    monkeypatch.setattr(_machine, "detect", detect)
+    monkeypatch.setattr(_machine, "_detect_local", detect)
     monkeypatch.setenv("ASCEND_DEEPEP_TRANSPORT", environment)
     cls = getattr(package, api)
     assert "transport" not in inspect.signature(cls).parameters
@@ -109,7 +109,7 @@ def test_machine_fixes_engine_before_bootstrap(
 @pytest.mark.parametrize("value", [None, "auto", "mte", "udma", "roce", "invalid"])
 def test_legacy_transport_does_not_reach_pod_constructor(public_runtime, monkeypatch, api, automatic, value):
     package, group, calls = public_runtime
-    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "mesh_clos", "source": "test"})
+    monkeypatch.setattr(_machine, "_detect_local", lambda _: ({"machine_type": "mesh_clos", "source": "test"}, None))
     cls = getattr(package, api)
 
     def initialize(self, *args, **kwargs):
