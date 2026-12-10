@@ -117,18 +117,14 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 同机沿用原有实现。跨机时按以下规则处理。
 
 - **Global Clos** 沿用 Direct UDMA。
-- **Mesh+Clos（Pod）** 沿用 V2 `ElasticBuffer`。V1 `Buffer` 仅支持单域资源，
-  跨机时在构造前报错。
+- **Mesh+Clos（Pod）** 同机和跨机共用 V2 [`ElasticBuffer`](elastic.md) 的通信实现。
+  HT Dispatch 按 `rank // 8` 划分逻辑 Mesh。V1 `Buffer` 仅支持单域，跨机时在构造前报错。
 - **Mesh+PCIe** 只支持同机，跨机时在构造前报错。
 
 跨机时，`buffer.machine_selection` 增加 `cross_host=True` 和 `ranks_per_host`。
 后者按主机在 EP rank 顺序中首次出现的次序，记录各主机参与的 rank 数。
 例如 `A、B、A、A` 对应 `[3, 1]`。同机或未传入组时不增加这两个字段。
 没有 EP 组时保留原有启动方式，由调用方保证各 rank 选择一致。
-
-主机分布不代表设备间的实际链路。选择器不重排 rank，也不将跨机 Pod 切换到 Global Clos。
-Mesh+Clos HT 仍按连续 8 个 rank 划分逻辑组。跨机拆组或交错排列能通过后端选择，
-不保证满足原有的队列和内存映射要求。详见 [ElasticBuffer 约束](elastic.md)。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
