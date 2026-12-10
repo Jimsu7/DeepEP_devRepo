@@ -9,6 +9,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include "kernels/peer_routes.hpp"
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
 #include <memory>
 #include <vector>
@@ -98,6 +99,12 @@ public:
     {
         return peer_table_;
     }
+    std::vector<int> query_peer_layers();
+    void set_peer_routes(bool enabled);
+    const ascend_deepep::PeerRoutes& peer_routes() const
+    {
+        return peer_routes_;
+    }
     uint64_t next_generation()
     {
         if (generation_ == std::numeric_limits<uint64_t>::max())
@@ -153,6 +160,9 @@ private:
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;
     bool peer_table_ = false;
+    enum class RouteState { Unqueried, Queried, Finalized };
+    RouteState route_state_ = RouteState::Unqueried;
+    ascend_deepep::PeerRoutes peer_routes_{};
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;
     DispatchControlLayout dispatch_control_layout_{};

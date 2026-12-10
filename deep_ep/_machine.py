@@ -241,15 +241,33 @@ def gather_records(group, record):
     return group.allgather(record)
 
 
-def _verify_cross_host_pod(records):
-    if not all(record["allow_cross_host_mesh"] for record in records):
-        raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
+def _configure_peer_routes(group, runtime):
+    """Use one HT protocol for the EP group. Each sender keeps its own QP0 routes."""
+    rank, world = runtime.rank, runtime.world_size
+    mismatch, error = False, None
+    try:
+        layers = runtime.native.query_peer_layers()
+        if not isinstance(layers, (list, tuple)) or len(layers) != world:
+            raise ValueError(f"invalid Mesh route row for rank {rank}")
+        for peer, layer in enumerate(layers):
+            if type(layer) is not int or layer not in ((-1,) if rank == peer else (0, 1)):
+                raise ValueError(f"invalid Mesh route from rank {rank} to {peer}: {layer}")
+            if peer != rank and (layer == 0) != (rank // 8 == peer // 8):
+                mismatch = True
+    except Exception as exc:
+        # Join the collective even on failure so all ranks can close together.
+        error = f"{type(exc).__name__}: {exc}"
 
-    # Mesh kernels group peers by rank // 8. Keep each group on one host.
-    for rank, record in enumerate(records):
-        first = (rank // 8) * 8
-        if record["host"] != records[first]["host"]:
-            raise ValueError(f"cross-host EP ranks {first} and {rank} share a logical Mesh but run on different hosts")
+    # Exchange one decision per rank, not the entire directed graph.
+    records = gather_records(group, {"mismatch": mismatch, "error": error})
+    failed = [(i, r["error"]) for i, r in enumerate(records) if r["error"]]
+    if failed:
+        raise RuntimeError(f"Mesh route query failed: {failed}")
+    if len(records) != world:
+        raise ValueError("invalid Mesh route count for EP group")
+    dynamic = any(r["mismatch"] for r in records)
+    runtime.native.set_peer_routes(dynamic)
+    return dynamic
 
 
 def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_host_mesh=True):
@@ -276,7 +294,9 @@ def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_h
         counts = Counter(r["host"] for r in records)
         if len(counts) > 1:
             if result["machine_type"] == "mesh_clos":
-                _verify_cross_host_pod(records)
+                if not all(r["allow_cross_host_mesh"] for r in records):
+                    raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
+                result = {**result, "cross_host": True}
             elif result["machine_type"] != "global_clos":
                 raise ValueError(
                     f"cross-host EP does not support {result['machine_type']}: ranks_per_host={list(counts.values())}"
@@ -325,6 +345,14 @@ class MachineSelector(type):
                 # The constructor's compatibility wrapper handles both naming
                 # styles; selection does not reinterpret values or defaults.
                 result = super().__call__(*args, **options)
+                if selection.get("cross_host"):
+                    runtime = result._runtime
+                    try:
+                        dynamic = _configure_peer_routes(group, runtime)
+                    except Exception:
+                        runtime.close()
+                        raise
+                    selection["peer_schedule"] = "dynamic" if dynamic else "rank_group"
         result.machine_type = selection["machine_type"]
         result.machine_selection = selection
         return result

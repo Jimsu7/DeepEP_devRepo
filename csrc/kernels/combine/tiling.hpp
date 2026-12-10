@@ -2,6 +2,7 @@
 
 #pragma once
 #include <cstdint>
+#include "../peer_routes.hpp"
 
 namespace ascend_deepep {
 namespace combine_config {
@@ -255,6 +256,7 @@ struct PutCombineTiling {
     uint32_t weight_topk, weight_rows, with_weights;
     uint64_t weight_recv_offset_bytes, weight_local_done_offset_bytes, weight_done_offset_bytes;
     uint32_t instance_id = 0;
+    PeerRoutes peer_routes{};
 };
 
 // For a fixed owner each peer emits one SO per lane at every logical window

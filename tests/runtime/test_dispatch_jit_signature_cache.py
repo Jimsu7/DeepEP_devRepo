@@ -226,7 +226,7 @@ def test_prepare_resolves_package_only_once_and_retries_initialization(monkeypat
     monkeypatch.setattr(jit, "initialize", initialize)
     prepared = []
     module = SimpleNamespace(
-        dispatch_jit_abi=2,
+        dispatch_jit_abi=3,
         prepare_dispatch_jit=prepared.append,
     )
     with pytest.raises(RuntimeError, match="temporary"):

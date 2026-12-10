@@ -52,6 +52,7 @@ kernels/dispatch/low_latency/device/dispatch_server_dedup_send.h
 kernels/dispatch/low_latency/dispatch_server_dedup_kernel.h
 kernels/dispatch/low_latency/launch.hpp
 kernels/dispatch/peer_address.hpp
+kernels/dispatch/peer_dispatch.hpp
 kernels/dispatch/peer_order.hpp
 kernels/dispatch/peer_protocol.hpp
 kernels/dispatch/peer_scale.hpp
@@ -63,4 +64,5 @@ kernels/dispatch/tiling.hpp
 kernels/dispatch/wqe_cache.hpp
 kernels/launch.hpp
 kernels/notify/tiling.hpp
+kernels/peer_routes.hpp
 kernels/udma_layout.hpp

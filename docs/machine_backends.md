@@ -118,19 +118,39 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
   两种方式可以混用。各 rank 在同一轮交换中核对后端，选择一致后继续。
 - **Mesh+Clos（Pod）**：自动识别支持 `0x03` 和 `0x07`。
   显式指定 `machine_type="pod"` 或 `"mesh_clos"` 时，由调用方确认机型。
-  V2 `ElasticBuffer` 按内核的 `rank // 8` 划分逻辑 Mesh，使用 EP 组内的 rank 顺序。
-  选择器要求每组成员的 boot ID 相同。一台主机可以承载多个逻辑组。
-  例如 rank 0～7 在 A、8～15 在 B 时通过检查。若 rank 4 在 B、rank 0 在 A，
-  第一个逻辑组跨越两台主机，构造前就会报错。
+  V2 `ElasticBuffer` 在 SHMEM 初始化后查询本 rank 到每个对端的 UDMA QP0 路由。
+  Linux boot ID 只用来区分同机和跨机，无法判断哪两个 rank 可以通过 Mesh 直连。
   V1 `Buffer` 仍仅支持单域 Mesh+Clos 资源。
 - **Mesh+PCIe**：保持同机限制。
 
 显式指定 `machine_type` 时由调用方确认机型，选择器跳过 RootInfo 和板号探测。
 自动识别失败时，传入 EP 组的所有成员都会收到该错误。
-通过分组检查后，SHMEM 在初始化时根据实际端点和路由判断可达性。
+SHMEM 在初始化时根据实际端点和路由判断可达性。
 算子支持的 EP 规模见[ElasticBuffer 说明](elastic.md)。
 Mesh+Clos 保留显式 rank/world_size/MPI 启动方式。没有 EP group 时，
 调用方须保证全体 rank 选择一致。
+
+### 跨机 Mesh+Clos 的 HT 调度
+
+每个 rank 调用 `aclshmemx_get_qp_net_layer`，把本端到各 peer 的路由保存在当前会话。
+在锁定的 SDK 中，QP0 的第 0 层表示 Mesh，第 1 层表示 Clos。查询失败或层号未知时，
+各 rank 交换错误后一起退出。成功时，每个 rank 只交换一个判断结果，设备端只需本地路由。
+
+- 若所有方向都满足同一组 `rank // 8` 内走 Mesh、组间走 Clos，保留原有调度。
+  `buffer.machine_selection["peer_schedule"]` 为 `rank_group`。
+- 只要有一个方向不符合上述条件，全组就采用 `dynamic`。HT Dispatch 按实际路由分配
+  隐藏向量发送任务，Mesh 分给多个核，Clos 由一个核依次提交。共享同一发送队列的任务
+  始终由同一个核提交。每个对端只使用 QP0，每个发送方只发布一次最终完成信号。
+  HT Combine 的回传按本端查到的方向分配，Mesh 使用 MTE，Clos 使用 UDMA。
+
+例如 EP16 中两台服务器交错分配 rank。若 SDK 返回 0→1 为 Clos、0→8 为 Mesh，
+rank 0 就按这两条路由发送。原有的八 rank 逻辑分组仍用于去重和归并，
+不改变 EP rank 顺序、专家编号或用户张量。路由随运行时参数传入，不按排列重新编译。
+
+此调度只针对传入 EP 组的跨机 V2 Mesh+Clos 高吞吐路径。Notify、权重、量化比例和
+低时延路径仍使用原有的 MTE 映射机制。查询到 UDMA 路由不能替代对端工作区映射检查。
+
+### Global Clos 的构造示例
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。

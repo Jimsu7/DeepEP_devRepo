@@ -315,7 +315,7 @@ def dispatch_jit_configuration():
         torch=torch.__version__,
         torch_npu=torch_npu.__version__,
         torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
-        mesh_dispatch_abi=2,
+        mesh_dispatch_abi=3,
         direct_device_schema="transport-and-udma-schedule-v3",
     )
     paths = {

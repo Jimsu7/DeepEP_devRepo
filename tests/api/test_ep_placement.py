@@ -1,6 +1,7 @@
 """Check the host placement of an EP group before constructing a Buffer."""
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -86,33 +87,120 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
     monkeypatch.setattr(_machine, "detect", detect)
     monkeypatch.setattr(_machine, "physical_device", lambda: pytest.fail("unexpected physical device query"))
     monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected extra board query"))
-    monkeypatch.setattr(public.__bases__[0], "__init__", lambda self, *args, **kw: calls.append((args, kw)))
+    runtime = SimpleNamespace(closed=True)
+
+    def initialize(self, *args, **kw):
+        calls.append((args, kw))
+        self._runtime = runtime
+
+    configure = Mock(return_value=True)
+    monkeypatch.setattr(public.__bases__[0], "__init__", initialize)
+    monkeypatch.setattr(_machine, "_configure_peer_routes", configure)
     buffer = public(group, machine_type=mode)
     assert calls == [((group,), {})]
     assert probes == (["detect"] if mode == "auto" else [])
     assert buffer.machine_type == "mesh_clos"
+    assert buffer.machine_selection["peer_schedule"] == "dynamic"
+    configure.assert_called_once_with(group, runtime)
 
 
 @pytest.mark.parametrize(
-    "hosts,first,other",
-    [
-        ("AAAABBBB", 0, 4),
-        ("AB" * 8, 0, 1),
-        ("A" * 8 + "B" * 5 + "C" * 3, 8, 13),
-    ],
+    "hosts",
+    ["AAAABBBB", "AB" * 8, "A" * 8 + "B" * 5 + "C" * 3, "A" * 8 + "B" * 8, "A" * 16 + "B" * 16],
 )
-def test_cross_host_pod_rejects_split_mesh(ep_group, hosts, first, other):
-    with pytest.raises(ValueError, match=f"cross-host EP ranks {first} and {other} share a logical Mesh"):
-        _machine.select("pod", ep_group(hosts))
-
-
-@pytest.mark.parametrize("hosts", ["A" * 8 + "B" * 8, "A" * 16 + "B" * 16, "A" * 8 + "B" * 4])
-def test_cross_host_pod_checks_only_group_boundaries(monkeypatch, ep_group, hosts):
+def test_cross_host_pod_defers_routes_to_runtime(monkeypatch, ep_group, hosts):
     group = ep_group(hosts)
     gather = Mock(wraps=_machine.gather_records)
     monkeypatch.setattr(_machine, "gather_records", gather)
-    assert _machine.select("pod", group)["machine_type"] == "mesh_clos"
+    assert _machine.select("pod", group) == {"machine_type": "mesh_clos", "source": "explicit", "cross_host": True}
     gather.assert_called_once()
+
+
+def _peer_runtime(rank, layers):
+    native = Mock()
+    native.query_peer_layers.return_value = layers
+    return SimpleNamespace(rank=rank, world_size=len(layers), native=native)
+
+
+def test_cross_host_pod_closes_runtime_when_peer_query_fails(monkeypatch):
+    import deep_ep
+
+    group = object()
+    runtime = _peer_runtime(0, [-1, 1])
+    runtime.closed = False
+    runtime.close = Mock(side_effect=lambda: setattr(runtime, "closed", True))
+
+    def gather(actual, record):
+        assert actual is group
+        if "host" in record:
+            return [record, {**record, "host": "B"}]
+        assert record == {"mismatch": True, "error": None}
+        return [record, {"mismatch": False, "error": "unavailable QP0"}]
+
+    public = deep_ep.ElasticBuffer
+    monkeypatch.setattr(_machine, "host_identity", lambda: "A")
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
+    monkeypatch.setattr(public.__bases__[0], "__init__", lambda self, group: setattr(self, "_runtime", runtime))
+    with pytest.raises(RuntimeError, match="Mesh route query failed.*unavailable QP0"):
+        public(group, machine_type="mesh_clos")
+    runtime.close.assert_called_once_with()
+    runtime.native.set_peer_routes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "domains,dynamic",
+    [
+        ("AAAABBBB", True),
+        ("AB" * 8, True),
+        ("A" * 8 + "B" * 5 + "C" * 3, True),
+        ("A" * 8 + "B" * 8, False),
+        ("ABCDEFGH" * 4, True),
+        (list(range(64)), True),
+        ([i // 8 for i in range(512)], False),
+    ],
+)
+def test_peer_layers_determine_schedule_for_entire_group(monkeypatch, domains, dynamic):
+    # Fabric domains can differ from hosts. Rank order and expert ownership stay unchanged.
+    layers = [
+        [-1 if rank == peer else int(domain != other) for peer, other in enumerate(domains)]
+        for rank, domain in enumerate(domains)
+    ]
+    records = [
+        {
+            "mismatch": any((domain == other) != (rank // 8 == peer // 8) for peer, other in enumerate(domains)),
+            "error": None,
+        }
+        for rank, domain in enumerate(domains)
+    ]
+    group = object()
+    gather = Mock(return_value=records)
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    for rank in (0, len(domains) - 1):
+        runtime = _peer_runtime(rank, layers[rank])
+        assert _machine._configure_peer_routes(group, runtime) is dynamic
+        runtime.native.query_peer_layers.assert_called_once_with()
+        gather.assert_called_once_with(group, records[rank])
+        runtime.native.set_peer_routes.assert_called_once_with(dynamic)
+        gather.reset_mock()
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, [0, -1, 0], [0, -1, 0, 0, 0], [0, 0, 0, 0], [-1, -1, 0, 0], [0, -1, 2, 0], [0, -1, True, 0]]
+)
+def test_invalid_peer_row_is_reported_collectively(monkeypatch, invalid):
+    runtime = _peer_runtime(1, [0, -1, 0, 0])
+    runtime.native.query_peer_layers.return_value = invalid
+
+    def gather(_, record):
+        assert "invalid Mesh route" in record["error"]
+        other = {"mismatch": False, "error": None}
+        return [other, record, other, other]
+
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    with pytest.raises(RuntimeError, match="Mesh route query failed.*invalid Mesh route"):
+        _machine._configure_peer_routes(object(), runtime)
+    runtime.native.set_peer_routes.assert_not_called()
 
 
 @pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])

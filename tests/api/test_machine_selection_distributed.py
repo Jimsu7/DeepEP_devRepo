@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,6 +49,29 @@ def _check_cross_host_global_clos(rank, group):
         assert gathers == [group]
 
 
+def _check_cross_host_mesh_routes(rank, group):
+    from deep_ep import _machine
+
+    configured = []
+    native = SimpleNamespace(set_peer_routes=configured.append)
+    runtime = SimpleNamespace(rank=rank, world_size=2, native=native)
+
+    def query():
+        if rank == 1:
+            raise RuntimeError("missing peer route")
+        return [-1, 0]
+
+    native.query_peer_layers = query
+    with pytest.raises(RuntimeError, match="Mesh route query failed.*missing peer route"):
+        _machine._configure_peer_routes(group, runtime)
+    assert not configured
+
+    # Only rank 1 needs a different outgoing path. Both ranks must switch together.
+    native.query_peer_layers = lambda: [-1, 0] if rank == 0 else [1, -1]
+    assert _machine._configure_peer_routes(group, runtime) is True
+    assert configured == [True]
+
+
 def _selection_worker(rank, store, result_dir):
     import torch.distributed as dist
     from deep_ep import _machine
@@ -85,12 +109,13 @@ def _selection_worker(rank, store, result_dir):
             patch.setattr(_machine, "detect", detect_pod)
             with pytest.raises(ValueError, match="cross-host EP.*V1"):
                 _machine.select("mesh_clos", group, allow_cross_host_mesh=rank == 0)
-            with pytest.raises(ValueError, match="cross-host EP ranks 0 and 1 share a logical Mesh"):
-                _machine.select("auto" if rank == 0 else "pod", group)
+            selected = _machine.select("auto" if rank == 0 else "pod", group)
+            assert selected["machine_type"] == "mesh_clos" and selected["cross_host"] is True
+            _check_cross_host_mesh_routes(rank, group)
             # A subgroup containing only rank 1 remains local even though WORLD spans two hosts.
             solo = dist.new_group([1], backend="gloo", timeout=timedelta(seconds=30))
             if rank == 1:
-                assert _machine.select("mesh_clos", solo)["machine_type"] == "mesh_clos"
+                assert _machine.select("mesh_clos", solo) == {"machine_type": "mesh_clos", "source": "explicit"}
                 dist.destroy_process_group(solo)
         results.append("placement_scoped_to_ep_group")
         results.append("cross_host_global_clos_selected")
@@ -129,8 +154,6 @@ def _selection_worker(rank, store, result_dir):
                                 assert instance.transport == ("mte" if expected == "mesh_pcie" else "udma")
         assert _machine.select("mesh_clos", group)["machine_type"] == "mesh_clos"
         results.append("legacy_transport_ignored_collectively")
-        from types import SimpleNamespace
-
         _card_adapter.host_identity = lambda: "same-host"
         _card_adapter.prepare(group, {})
         with pytest.raises(RuntimeError, match="preflight failed collectively"):
