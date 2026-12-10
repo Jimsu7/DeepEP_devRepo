@@ -36,7 +36,6 @@ def normalize_machine_type(value):
 # Only the migrated implementation takes an engine argument internally. Mesh+Clos
 # retains its own initialization contract and mixed-engine configuration.
 _TRANSPORT_BY_MACHINE = {"global_clos": "udma", "mesh_pcie": "mte"}
-_POD_BOARDS = (0x03, 0x07)
 # Missing-file fallback only; Clos boards match the pinned SHMEM product rules.
 _MACHINE_BY_BOARD = {
     0x03: "mesh_clos",
@@ -142,87 +141,35 @@ def physical_device():
     raise RuntimeError("physical device mapping unavailable; specify machine_type explicitly")
 
 
-def _dcmi_device(physical):
+def _board_id(physical):
     dcmi = ctypes.CDLL("libdcmi.so")
     if dcmi.dcmiv2_init() != 0:
         raise RuntimeError("DCMI initialization failed")
-    logical = ctypes.c_uint32()
+    logical, board = ctypes.c_uint32(), ctypes.c_uint32()
     mapping = getattr(dcmi, "dcmiv2_get_dev_id_by_chip_phy_id", None)
     if mapping is None:
         mapping = dcmi.dcmiv2_get_dev_id_from_chip_phyid
     mapping.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
     mapping.restype = ctypes.c_int
-    if mapping(physical, ctypes.byref(logical)) != 0:
-        raise RuntimeError("DCMI physical device mapping failed")
-    return dcmi, logical.value
-
-
-def _board_id(physical):
-    dcmi, logical = _dcmi_device(physical)
-    board = ctypes.c_uint32()
     fn = dcmi.dcmiv2_get_mainboard_id
     fn.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
     fn.restype = ctypes.c_int
-    if fn(logical, ctypes.byref(board)) != 0:
+    if mapping(physical, ctypes.byref(logical)) != 0 or fn(logical.value, ctypes.byref(board)) != 0:
         raise RuntimeError("DCMI board query failed")
     return board.value
 
 
-class _SpodInfo(ctypes.Structure):
-    # dcmi_spod_info in the pinned SHMEM SDK's dl_dcmi_types.h.
-    _fields_ = [
-        ("sdid", ctypes.c_uint32),
-        ("super_pod_size", ctypes.c_uint32),
-        ("super_pod_id", ctypes.c_uint32),
-        ("server_index", ctypes.c_uint32),
-        ("chassis_id", ctypes.c_uint32),
-        ("super_pod_type", ctypes.c_uint32),
-        ("reserve", ctypes.c_uint32 * 6),
-    ]
-
-
-def _pod_location(physical):
-    dcmi, logical = _dcmi_device(physical)
-    info = _SpodInfo(super_pod_id=0xFFFFFFFF, server_index=0xFFFF)
-    size = ctypes.c_uint32(ctypes.sizeof(info))
-    fn = dcmi.dcmiv2_get_device_info
-    fn.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    fn.restype = ctypes.c_int
-    main_cmd_chip_inf, sub_cmd_spod_info = 12, 1
-    status = fn(logical, main_cmd_chip_inf, sub_cmd_spod_info, ctypes.byref(info), ctypes.byref(size))
-    if status != 0:
-        raise RuntimeError(f"DCMI SPOD query returned {status}")
-    required_size = _SpodInfo.server_index.offset + ctypes.sizeof(ctypes.c_uint32)
-    if size.value < required_size or info.super_pod_id == 0xFFFFFFFF or info.server_index >= 0xFFFF:
-        raise ValueError("DCMI returned an incomplete or invalid Pod location")
-    return info.super_pod_id, info.server_index
-
-
-def _dcmi_output(option, physical):
+def board_id(physical):
     # Driver calls can block. A spawned CPU-only helper bounds the query without
     # forking an initialized Torch/NPU process or changing its device context.
     query = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), option, str(physical)],
+        [sys.executable, str(Path(__file__).resolve()), "--board", str(physical)],
         capture_output=True,
         text=True,
         timeout=5,
         check=True,
     )
-    return query.stdout.strip()
-
-
-def board_id(physical):
-    return int(_dcmi_output("--board", physical))
-
-
-def pod_location(physical):
-    """Read the Pod's hardware super-pod ID and server index in one driver query."""
-    try:
-        output = _dcmi_output("--pod-location", physical)
-    except subprocess.CalledProcessError as exc:
-        detail = exc.stderr.strip().splitlines() if exc.stderr else []
-        raise RuntimeError(detail[-1] if detail else f"DCMI helper exited with status {exc.returncode}") from exc
-    return tuple(json.loads(output))
+    return int(query.stdout.strip())
 
 
 def detect(rootinfo_path=None):
@@ -251,26 +198,21 @@ def detect_physical(physical, rootinfo_path=None):
         topo_path = Path(root["topo_file_path"])
         topo, topo_hash = read_json(topo_path)
         kind = classify_root(root, topo, physical)
-        board = None
         if kind == "mesh_and_clos":
-            board = board_id(physical)
-            if board not in _POD_BOARDS:
+            if board_id(physical) not in (3, 7):
                 raise ValueError("Mesh+Clos board is not validated; specify machine_type")
             kind = "mesh_clos"
         elif kind == "mesh4":
             if board_id(physical) != 0x6C:
                 raise ValueError("four-card Mesh requires MESH_PCIE board 0x6c")
             kind = "mesh_pcie"
-        selection = {
+        return {
             "machine_type": kind,
             "source": "rootinfo",
             "physical_device": physical,
             "rootinfo_sha256": root_hash,
             "topology_sha256": topo_hash,
         }
-        if board is not None:
-            selection["board"] = board
-        return selection
     if rootinfo_path is not None:
         raise ValueError(f"explicit rootinfo is missing: {path}")
     board = board_id(physical)
@@ -299,38 +241,15 @@ def gather_records(group, record):
     return group.allgather(record)
 
 
-def _verify_cross_host_pod(group, selection):
-    """Match the EP group's rank order to the Mesh domains reported by DCMI."""
-    location, error = None, None
-    try:
-        if selection["source"] == "explicit":
-            physical = physical_device()
-        else:
-            if selection.get("board") not in _POD_BOARDS:
-                raise ValueError("automatic SPOD placement requires Pod board 0x03 or 0x07")
-            physical = selection["physical_device"]
-        location = pod_location(physical)
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+def _verify_cross_host_pod(records):
+    if not all(record["allow_cross_host_mesh"] for record in records):
+        raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
 
-    records = gather_records(group, (location, error))
-    failed = [(rank, err) for rank, (_, err) in enumerate(records) if err is not None]
-    if failed:
-        raise ValueError(f"cross-host EP could not verify Mesh+Clos placement: {failed}")
-    locations = [loc for loc, _ in records]
-    super_pod = locations[0][0]
-    first_rank_by_server = {}
-    for rank, (pod, server) in enumerate(locations):
-        if pod != super_pod:
-            raise ValueError(f"cross-host EP rank {rank} is in super_pod_id={pod}, rank 0 is in {super_pod}")
-        # A physical Mesh must start at the same rank as its kernel group.
-        first = first_rank_by_server.setdefault(server, rank)
-        start = (rank // 8) * 8
-        if first != start:
-            raise ValueError(
-                f"cross-host EP rank {rank}: server_index={server} starts at rank {first}, "
-                f"but the kernel Mesh group starts at rank {start}"
-            )
+    # Mesh kernels group peers by rank // 8. Keep each group on one host.
+    for rank, record in enumerate(records):
+        first = (rank // 8) * 8
+        if record["host"] != records[first]["host"]:
+            raise ValueError(f"cross-host EP ranks {first} and {rank} share a logical Mesh but run on different hosts")
 
 
 def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_host_mesh=True):
@@ -357,9 +276,7 @@ def select(machine_type="auto", group=None, rootinfo_path=None, *, allow_cross_h
         counts = Counter(r["host"] for r in records)
         if len(counts) > 1:
             if result["machine_type"] == "mesh_clos":
-                if not all(r["allow_cross_host_mesh"] for r in records):
-                    raise ValueError("cross-host EP is unsupported by the V1 single-domain Mesh+Clos Buffer")
-                _verify_cross_host_pod(group, result)
+                _verify_cross_host_pod(records)
             elif result["machine_type"] != "global_clos":
                 raise ValueError(
                     f"cross-host EP does not support {result['machine_type']}: ranks_per_host={list(counts.values())}"
@@ -434,7 +351,6 @@ class HandleSelector(type):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("--board", "--pod-location"):
-        raise SystemExit("expected --board or --pod-location followed by PHYSICAL_ID")
-    physical = int(sys.argv[2])
-    print(_board_id(physical) if sys.argv[1] == "--board" else json.dumps(_pod_location(physical)))
+    if len(sys.argv) != 3 or sys.argv[1] != "--board":
+        raise SystemExit("expected --board PHYSICAL_ID")
+    print(_board_id(int(sys.argv[2])))

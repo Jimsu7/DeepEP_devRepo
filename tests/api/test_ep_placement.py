@@ -1,6 +1,7 @@
 """Check the host placement of an EP group before constructing a Buffer."""
 
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,17 +10,12 @@ from deep_ep import _machine
 
 @pytest.fixture
 def ep_group(monkeypatch):
-    def configure(hosts, locations=None):
+    def configure(hosts):
         group = object()
         monkeypatch.setattr(_machine, "host_identity", lambda: hosts[0])
 
         def gather(actual_group, record):
             assert actual_group is group
-            if isinstance(record, tuple):
-                if record[1] is not None:
-                    return [record] * len(hosts)
-                assert record == (locations[0], None)
-                return [(location, None) for location in locations]
             assert record["host"] == hosts[0]
             return [{**record, "host": host} for host in hosts]
 
@@ -33,7 +29,6 @@ def ep_group(monkeypatch):
 @pytest.mark.parametrize("automatic", [False, True])
 def test_single_host_preserves_selection(monkeypatch, ep_group, kind, automatic):
     group = ep_group("A" * 8)
-    monkeypatch.setattr(_machine, "pod_location", lambda _: pytest.fail("unexpected single-host SPOD query"))
     local = {"machine_type": kind, "source": "rootinfo", "physical_device": 5}
     monkeypatch.setattr(_machine, "detect", lambda _: local if automatic else pytest.fail("unexpected detection"))
     expected = local if automatic else {"machine_type": kind, "source": "explicit"}
@@ -77,9 +72,7 @@ def test_cross_host_mesh_pcie_fails_before_backend_construction(monkeypatch, ep_
 def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, board):
     import deep_ep
 
-    # The Mesh instances follow EP subgroup order, not the numerical order of their IDs.
-    locations = [(6, server) for server in (17, 2, 93, 8) for _ in range(8)]
-    group = ep_group("D" * 8 + "A" * 8 + "C" * 8 + "B" * 8, locations)
+    group = ep_group("D" * 8 + "A" * 8 + "C" * 8 + "B" * 8)
     probes, calls = [], []
 
     def detect(_):
@@ -91,34 +84,35 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
     public = deep_ep.ElasticBuffer
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "detect", detect)
-    monkeypatch.setattr(_machine, "physical_device", lambda: probes.append("physical_device") or 7)
+    monkeypatch.setattr(_machine, "physical_device", lambda: pytest.fail("unexpected physical device query"))
     monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected extra board query"))
-    monkeypatch.setattr(_machine, "pod_location", lambda physical: probes.append(physical) or locations[0])
     monkeypatch.setattr(public.__bases__[0], "__init__", lambda self, *args, **kw: calls.append((args, kw)))
     buffer = public(group, machine_type=mode)
     assert calls == [((group,), {})]
-    assert probes == (["detect", 5] if mode == "auto" else ["physical_device", 7])
+    assert probes == (["detect"] if mode == "auto" else [])
     assert buffer.machine_type == "mesh_clos"
 
 
 @pytest.mark.parametrize(
-    "board,locations,reason",
+    "hosts,first,other",
     [
-        (0x03, [(4, 91)] * 8 + [(7, 3)] * 8, "super_pod_id"),
-        (0x03, [(4, 91), (4, 3)] * 8, "server_index"),
-        (0x03, [(4, 91)] * 8 + [(4, 3)] * 8 + [(4, 91)] * 8, "server_index"),
-        (0x44, [(4, 91)] * 8 + [(4, 3)] * 8, "Pod board"),
+        ("AAAABBBB", 0, 4),
+        ("AB" * 8, 0, 1),
+        ("A" * 8 + "B" * 5 + "C" * 3, 8, 13),
     ],
 )
-def test_cross_host_pod_rejects_incompatible_placement(monkeypatch, ep_group, board, locations, reason):
-    group = ep_group([server for _, server in locations], locations)
-    local = {"machine_type": "mesh_clos", "source": "rootinfo", "physical_device": 3, "board": board}
-    monkeypatch.setattr(_machine, "detect", lambda _: local)
-    monkeypatch.setattr(
-        _machine, "pod_location", lambda _: locations[0] if board == 0x03 else pytest.fail("queried SPOD")
-    )
-    with pytest.raises(ValueError, match=f"cross-host EP.*{reason}"):
-        _machine.select("auto", group)
+def test_cross_host_pod_rejects_split_mesh(ep_group, hosts, first, other):
+    with pytest.raises(ValueError, match=f"cross-host EP ranks {first} and {other} share a logical Mesh"):
+        _machine.select("pod", ep_group(hosts))
+
+
+@pytest.mark.parametrize("hosts", ["A" * 8 + "B" * 8, "A" * 16 + "B" * 16, "A" * 8 + "B" * 4])
+def test_cross_host_pod_checks_only_group_boundaries(monkeypatch, ep_group, hosts):
+    group = ep_group(hosts)
+    gather = Mock(wraps=_machine.gather_records)
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    assert _machine.select("pod", group)["machine_type"] == "mesh_clos"
+    gather.assert_called_once()
 
 
 @pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])
@@ -184,7 +178,6 @@ def test_v1_keyword_mpi_comm_uses_the_same_host_check(monkeypatch, ep_group):
     class CustomBuffer(deep_ep.Buffer):
         __module__ = legacy.__name__
 
-    monkeypatch.setattr(_machine, "pod_location", lambda _: pytest.fail("V1 queried SPOD"))
     for api in (deep_ep.Buffer, CustomBuffer):
         with pytest.raises(ValueError, match="cross-host EP.*V1"):
             api(None, comm=ep_group("AB"), machine_type="mesh_clos")
