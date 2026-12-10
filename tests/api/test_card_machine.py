@@ -77,7 +77,7 @@ def test_card_incomplete_topology_is_rejected(fault):
 def test_card_without_rootinfo_uses_board_rule(monkeypatch):
     monkeypatch.setattr(Path, "exists", lambda _: False)
     monkeypatch.setattr(_machine, "physical_device", lambda: 3)
-    monkeypatch.setattr(_machine, "_board_and_logical", lambda _: (0x6C, 0))
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x6C)
     result = _machine.select()
     assert result["machine_type"] == "mesh_pcie" and result["board"] == 0x6C
     with pytest.raises(RuntimeError, match="explicit rootinfo is missing"):
