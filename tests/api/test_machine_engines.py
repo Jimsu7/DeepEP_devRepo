@@ -20,12 +20,18 @@ def public_runtime(monkeypatch):
     calls = []
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
 
-    def gather(_, record):
+    def host_identity():
+        calls.append(("host",))
+        return "one-host"
+
+    def gather(ep_group, record):
+        assert ep_group is group
+        calls.append(("selection",))
         return [record, record]
 
+    monkeypatch.setattr(_machine, "host_identity", host_identity)
     monkeypatch.setattr(_machine, "gather_records", gather)
-    monkeypatch.setattr(_card_adapter, "gather_records", gather)
-    monkeypatch.setattr(_card_adapter, "host_identity", lambda: "one-host")
+    monkeypatch.setattr(_card_adapter, "gather_records", lambda _, errors: [errors, errors])
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
 
@@ -90,12 +96,13 @@ def test_machine_fixes_engine_before_bootstrap(
         assert instance.machine_type == machine and instance.transport == engine
         if machine == "global_clos":
             policy = instance._udma_auto_policy
+            assert policy.topology_known and policy.ranks_per_group == group.size()
             assert (policy.peers_per_worker, policy.workers_per_peer, policy.wqes_per_visit) == (1, 2, 8)
             assert policy.config(20).num_aiv == 20
         else:
             assert instance._udma_auto_policy is None
         assert calls == (
-            [("bootstrap", engine), ("native", engine)]
+            [("host",), ("selection",), ("bootstrap", engine), ("native", engine)]
             + ([("mapping",)] if machine == "mesh_pcie" else [])
             + ([("barrier",)] if api == "ElasticBuffer" else [])
         )
@@ -118,4 +125,4 @@ def test_legacy_transport_does_not_reach_pod_constructor(public_runtime, monkeyp
     monkeypatch.setattr(cls.__bases__[0], "__init__", initialize)
     instance = cls(group, machine_type="auto" if automatic else "mesh_clos", transport=value, explicitly_destroy=True)
     assert instance.machine_type == "mesh_clos"
-    assert calls == [((group,), {"explicitly_destroy": True})]
+    assert calls == [("host",), ("selection",), ((group,), {"explicitly_destroy": True})]

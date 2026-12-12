@@ -10,7 +10,7 @@ import pytest
 from tests.utils.cpp import cpp_functions
 
 
-def test_split_mesh_ll(tmp_path):
+def test_ll_forwarding_uses_logical_groups(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("LL sender test requires a C++17 compiler")
@@ -54,11 +54,9 @@ struct Sender {
 int main() {
     static_assert(!EpServerDedupEnabled(32) && EpServerDedupEnabled(33));
     static CommArgs args{};
-    assert(args.splitGroupMask == 0);
-    auto check = [&](int world, unsigned split, std::initializer_list<unsigned> targets,
+    auto check = [&](int world, std::initializer_list<unsigned> targets,
                      unsigned direct, unsigned relay, unsigned sent) {
         args.rankSize = world;
-        args.splitGroupMask = split;
         Sender s{&args};
         for (auto peer : targets) {
             s.routeIds_.SetValue(s.k_, peer);
@@ -73,14 +71,13 @@ int main() {
             if (sent & (1U << k))
                 assert(s.sourceWeights_.GetValue(k) == ((direct & (1U << k)) ? s.routeWeights_.GetValue(k) : 1.f));
     };
-    check(16, 0, {9, 8}, 0, 3, 1);
-    check(16, 1, {9, 8}, 0, 3, 1);  // Only the source group is split.
-    check(16, 3, {9, 8}, 3, 0, 3);
-    // Split group 1, intact group 2 and our own group in the same token.
-    check(32, 2, {9, 16, 8, 17, 0, 1}, 0b110101, 0b001010, 0b110111);
-    check(256, 1U << 31, {249, 248}, 3, 0, 3);
+    // Two routes to the same remote logical group share one first hop, even on different hosts.
+    check(16, {9, 8}, 0, 3, 1);
+    check(16, {9, 0}, 3, 0, 3);
+    check(32, {9, 16, 8, 17, 0, 1}, 0b110000, 0b001111, 0b110011);
+    check(256, {249, 248}, 0, 3, 1);
     args.rank = 255;
-    check(256, 0, {249, 248, 0, 1}, 3, 12, 7);
+    check(256, {249, 248, 0, 1}, 3, 12, 7);
 }
 """,
         encoding="utf-8",

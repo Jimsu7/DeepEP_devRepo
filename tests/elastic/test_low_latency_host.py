@@ -55,6 +55,7 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, fail
     rt = buf._runtime
     rt.notify_lock = Lock()
     rt.notify_failed = False
+    rt.debug_collectives = False
     rt.low_latency_comm_args = object() if warm else None
     rt.stream, rt.native, rt.ht_routes_pending = object(), object(), True
 
@@ -86,7 +87,8 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, fail
     def agree(runtime, error, signature, operation, *, phase, force):
         assert runtime is rt and (error is not None) == (failure in ("local", "mapping", "upload"))
         assert runtime.low_latency_comm_args is None
-        assert not signature and operation == "Dispatch" and phase == 2 and force
+        assert signature == [8, 8, 128, 2, 32, 0, 0, 0, 0]
+        assert operation == "Dispatch" and phase == 2 and force
         calls.append("agree")
         if failure:
             raise RuntimeError("before stream")
@@ -107,6 +109,41 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, fail
     assert rt.ht_routes_pending
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("do_cpu_sync", [None, True, False])
+def test_ll_rejects_different_count_modes_before_stream(monkeypatch, warm, do_cpu_sync):
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    buf = make_buffer(group=object())
+    rt = buf._runtime
+    rt.notify_lock, rt.notify_failed, rt.debug_collectives = Lock(), False, warm
+    rt.stream, rt.native = object(), object()
+    cached = object() if warm else None
+    rt.low_latency_comm_args = cached
+    native = SimpleNamespace(shmem_dynamic_meta=True, low_latency_comm_args=lambda _: b"table")
+    monkeypatch.setattr(elastic, "require_native", lambda _: native)
+    monkeypatch.setattr(elastic, "npu_api", lambda: SimpleNamespace(stream=nullcontext))
+    monkeypatch.setattr(buf, "_upload_low_latency", lambda *_: object())
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+
+    def gather(peers, local, group):
+        assert group is rt.group
+        end = 4 + int(local[3])
+        assert local[4:end].tolist() == [8, 64, 128, 2, 32, 0, 1, 1, int(do_cpu_sync is not False)]
+        for peer in peers:
+            peer.copy_(local)
+        peers[1][end - 1] = int(do_cpu_sync is False)
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    hidden = torch.empty((8, 128), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((8, 1), dtype=torch.int32)
+    indices = torch.empty((8, 2), dtype=torch.int64)
+    with pytest.raises(ValueError, match="ranks disagree on call parameters"):
+        buf._dispatch_low_latency((hidden, scales), indices, None, 32, 64, False, do_cpu_sync, {})
+    assert rt.low_latency_comm_args is cached
+
+
 @pytest.mark.parametrize("op", ["Dispatch", "Notify", "Combine"])
 def test_first_ht_checks_routes_collectively_and_only_caches_success(monkeypatch, op):
     checks = []
@@ -123,8 +160,15 @@ def test_first_ht_checks_routes_collectively_and_only_caches_success(monkeypatch
         if len(checks) == 2:
             raise ValueError("another rank failed")
 
-    rt = SimpleNamespace(native=SimpleNamespace(check_ht_routes=check), ht_routes_pending=True)
+    rt = SimpleNamespace(native=SimpleNamespace(check_ht_routes=check), ht_routes_pending=False, notify_failed=True)
     monkeypatch.setattr(elastic, "_collective_check", agree)
+    with pytest.raises(RuntimeError, match="previous communication launch failed"):
+        elastic._check_ht_routes(rt, op)
+    rt.ht_routes_pending = True
+    with pytest.raises(RuntimeError, match="previous communication launch failed"):
+        elastic._check_ht_routes(rt, op)
+    assert not checks and rt.ht_routes_pending
+    rt.notify_failed = False
     with pytest.raises(RuntimeError, match="QP0"):
         elastic._check_ht_routes(rt, op)
     with pytest.raises(ValueError, match="another rank"):

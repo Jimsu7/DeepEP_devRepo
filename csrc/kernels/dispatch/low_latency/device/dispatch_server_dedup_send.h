@@ -157,12 +157,9 @@ public:
         // 以组内最小 k 对应专家作为首跳目标，把其他成员的路由信息放入包尾，
         // 由目标接收端继续转发。所有首跳优先发出，尽早启动远端 relay。
 
-        // A relay inside a split group could send the same token across hosts twice.
-        const uint32_t ownServer = args_->rank / 8U;
-        const uint32_t directGroups = args_->splitGroupMask | (1U << ownServer);
         for (uint32_t token = 0; token < count_; ++token) {
             uint32_t directMask = 0, firstHopCount = 0;
-            Classify(token, directGroups, directMask, firstHopCount);
+            Classify(token, directMask, firstHopCount);
             sourceMasks_.SetValue(token, 0U);
             for (uint32_t group = 0; group < firstHopCount; ++group) {
                 const uint32_t mask = firstHopMasks_.GetValue(group);
@@ -198,6 +195,7 @@ public:
         // across first hops and server boundaries without an added drain.
         const uint32_t serverNum = args_->rankSize / 8U;
         const uint32_t expertsPerServer = localExperts_ * 8U;
+        const uint32_t ownServer = args_->rank / 8U;
         for (uint32_t step = 0; step < serverNum; ++step) {
             const uint32_t server = EpServerOrder::ServerDedupDispatchDirectOrder(serverNum, ownServer, step);
             const uint32_t firstExpert = server * expertsPerServer;
@@ -262,15 +260,15 @@ private:
         scratch_->InitBuffer(buffer, bytes);
         usedBytes_ += bytes;
     }
-    // Merge multiple routes only when the destination is an intact remote group.
-    __aicore__ inline void Classify(uint32_t token, uint32_t directGroups, uint32_t& directMask, uint32_t& groups)
+    // 摘要：按目标 server 对当前 token 的路由分类：同 server 多条远端路由合并为 FIRST_HOP，其余为 DIRECT。
+    __aicore__ inline void Classify(uint32_t token, uint32_t& directMask, uint32_t& groups)
     {
         uint32_t seen = 0, grouped = 0;
         for (uint32_t k = 0; k < k_; ++k) {
             const uint32_t expert = uint32_t(routeIds_.GetValue((start_ + token) * k_ + k));
             const uint32_t server = expert / localExperts_ / 8U;
             const uint32_t bit = uint32_t(1) << k, serverBit = uint32_t(1) << server;
-            if (directGroups & serverBit) {
+            if (server == uint32_t(args_->rank) / 8U) {
                 directMask |= bit;
             } else if ((seen & serverBit) == 0U) {
                 seen |= serverBit;

@@ -61,7 +61,7 @@ def test_cross_host_mesh_pcie_fails_before_backend_construction(monkeypatch, ep_
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(global_clos, "buffer_class", unexpected)
-    monkeypatch.setattr(mesh_pcie, "prepare", unexpected)
+    monkeypatch.setattr(mesh_pcie, "buffer_class", unexpected)
     public = getattr(deep_ep, api_name)
     monkeypatch.setattr(public.__bases__[0], "__init__", unexpected)
     with pytest.raises(ValueError, match="cross-host EP"):
@@ -101,7 +101,7 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
         ("AAAABBBB", [4, 4], (0,) * 4 + (1,) * 4),
         ("AB" * 8, [8, 8], (0, 1) * 8),
         ("A" * 8 + "B" * 5 + "C" * 3, [8, 5, 3], (0,) * 8 + (1,) * 5 + (2,) * 3),
-        ("A" * 16 + "B" * 16, [16, 16], None),
+        ("A" * 16 + "B" * 16, [16, 16], (0,) * 16 + (1,) * 16),
         ("BCABACBB", [4, 2, 2], (0, 1, 2, 0, 2, 1, 0, 0)),
     ],
 )
@@ -148,6 +148,65 @@ def test_cross_host_global_clos_constructs_udma_backend(monkeypatch, ep_group, a
     assert buffer.machine_selection["ranks_per_host"] == counts
 
 
+@pytest.mark.parametrize("hosts", [("A", "A", "B", "B"), (None,) * 4, ("A", "A", "B", None)])
+def test_global_clos_reuses_selection_hosts(monkeypatch, ep_group, hosts):
+    import deep_ep
+    from deep_ep.backends import global_clos
+    from deep_ep.backends.direct.udma_policy import UdmaPolicy
+
+    group = ep_group(hosts)
+    gather = Mock(wraps=_machine.gather_records)
+    identity = Mock(side_effect=OSError("boot ID unavailable")) if hosts[0] is None else Mock(return_value=hosts[0])
+    monkeypatch.setattr(_machine, "host_identity", identity)
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    monkeypatch.setattr(sys.modules[deep_ep.ElasticBuffer.__module__], "require_native", lambda _: None)
+
+    class Backend:
+        def __init__(self, group, transport):
+            assert _machine.placement_hosts(object(), "global_clos") == ()
+            assert _machine.placement_hosts(group, "mesh_clos") == ()
+            self.policy = UdmaPolicy(len(hosts), 1, 1, 1, 1).bind_group(group)
+
+    monkeypatch.setattr(global_clos, "buffer_class", lambda _: Backend)
+    buffer = deep_ep.ElasticBuffer(group, machine_type="global_clos")
+    assert buffer.policy.topology_known == (None not in hosts)
+    if None in hosts:
+        assert "cross_host" not in buffer.machine_selection
+    else:
+        assert buffer.policy.ranks_per_group == 2
+    identity.assert_called_once()
+    gather.assert_called_once()
+    assert _machine.placement_hosts(group, "global_clos") == ()
+
+
+def test_nested_construction_restores_placement_after_error(monkeypatch):
+    import deep_ep
+
+    outer, inner = object(), object()
+    public = deep_ep.ElasticBuffer
+    monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
+
+    def gather(group, record):
+        hosts = "AABB" if group is outer else "ABAB"
+        return [{**record, "host": host} for host in hosts]
+
+    def initialize(self, group):
+        if group is inner:
+            assert _machine.placement_hosts(outer, "mesh_clos") == ()
+            assert _machine.placement_hosts(inner, "mesh_clos") == (0, 1, 0, 1)
+            raise RuntimeError("inner initialization failed")
+        assert _machine.placement_hosts(outer, "mesh_clos") == (0, 0, 1, 1)
+        with pytest.raises(RuntimeError, match="inner initialization failed"):
+            public(inner, machine_type="pod")
+        assert _machine.placement_hosts(outer, "mesh_clos") == (0, 0, 1, 1)
+
+    monkeypatch.setattr(_machine, "host_identity", lambda: "A")
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    monkeypatch.setattr(public.__bases__[0], "__init__", initialize)
+    public(outer, machine_type="pod")
+    assert _machine.placement_hosts(outer, "mesh_clos") == ()
+
+
 def test_host_query_error_is_exchanged(monkeypatch):
     def failed():
         raise OSError("boot ID unavailable")
@@ -191,7 +250,16 @@ def test_v1_keyword_mpi_comm_uses_the_same_host_check(monkeypatch, ep_group):
 
 
 @pytest.mark.parametrize("combine_only", [False, True])
-@pytest.mark.parametrize("host_layout,route_error", [("AAAA", ""), ("ABAC", ""), ("A" * 8 + "BC" * 4, "missing Clos")])
+@pytest.mark.parametrize(
+    "host_layout,route_error",
+    [
+        ("AAAA", ""),
+        ("ABAC", ""),
+        ("A" * 8 + "B" * 8, ""),
+        ("A" * 8 + "B" * 8, "missing MTE"),
+        ("A" * 8 + "BC" * 4, "missing Clos"),
+    ],
+)
 def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, host_layout, route_error):
     pytest.importorskip("torch")
     import torch.distributed as dist
@@ -202,8 +270,14 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
 
     group = ep_group(host_layout)
     world = len(host_layout)
-    close = Mock()
-    runtime = Mock(return_value=SimpleNamespace(peer_access_error="", ll_split_groups=0, close=close))
+    close, abort = Mock(), Mock()
+    if route_error == "missing MTE":
+        abort.side_effect = RuntimeError("SHMEM cleanup failed")
+    runtime = Mock(
+        return_value=SimpleNamespace(
+            peer_access_error="", ht_routes_pending=False, close=close, abort_initialization=abort
+        )
+    )
     combine = Mock(return_value=runtime.return_value)
     native = SimpleNamespace(
         next_instance_id=lambda: 0,
@@ -225,12 +299,18 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
     monkeypatch.setattr(_runtime, "gather_records", admission)
     args = dict(group=group, machine_type="pod", num_bytes=2 << 20, explicitly_destroy=True, combine_only=combine_only)
     if route_error:
-        # This rank's own logical Mesh is intact. A failure elsewhere must still close it.
-        with pytest.raises(RuntimeError, match="EP rank 15: missing Clos"):
+        # This rank's own Mesh is intact. A remote failure still rolls it back without a device barrier.
+        with pytest.raises(RuntimeError, match=f"EP rank 15: {route_error}") as raised:
             deep_ep.ElasticBuffer(**args)
+        if abort.side_effect:
+            assert "SHMEM cleanup failed" in raised.value.__notes__[0]
+        abort.assert_called_once()
+        close.assert_not_called()
     else:
         buffer = deep_ep.ElasticBuffer(**args)
         buffer.destroy()
+        close.assert_called_once()
+        abort.assert_not_called()
     call = combine if combine_only else runtime
     call.assert_called_once()
     if host_layout == "AAAA":
@@ -239,6 +319,5 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
     else:
         assert call.call_args.args[8] == tuple(ord(host) - ord("A") for host in host_layout)
         admission.assert_called_once_with(group, "")
-    assert _machine.mesh_host_ids(group) == ()
+    assert _machine.placement_hosts(group, "mesh_clos") == ()
     assert not _runtime._OWNERS
-    close.assert_called_once()

@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from ._machine import gather_records, mesh_host_ids
+from ._machine import gather_records, placement_hosts
 from ._native import npu_api, require_native
 from ._store import StoreGroup
 
@@ -301,7 +301,7 @@ class Runtime:
             self.notify_failed = False
             self.notify_inflight = None
             self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
-            hosts = mesh_host_ids(group) if udma and group is not None else ()
+            hosts = placement_hosts(group, "mesh_clos") if udma and group is not None else ()
             placement = (hosts,) if hosts else ()
             self.native = (
                 native.create_combine_runtime(
@@ -316,19 +316,27 @@ class Runtime:
                     else factory(rank, size, capacity, address, timeout)
                 )
             )
-            _OWNERS.add(self)
-            peer_error = getattr(self.native, "peer_access_error", "")
             try:
-                self.ht_routes_pending = bool(hosts and self.native.ll_split_groups)
+                peer_error = getattr(self.native, "peer_access_error", "")
+                self.ht_routes_pending = bool(hosts and self.native.ht_routes_pending)
                 if hosts:
-                    # Even ranks in intact groups must see a split peer's admission failure.
+                    # All ranks must agree before the first device barrier.
                     errors = gather_records(group, peer_error)
                     peer_error = next((f"EP rank {i}: {err}" for i, err in enumerate(errors) if err), "")
                 if peer_error:
                     raise RuntimeError(peer_error)
-            except Exception:
-                self.close()
+            except Exception as error:
+                if not hosts:
+                    self.close()
+                    raise
+                try:
+                    self.native.abort_initialization()
+                except Exception as cleanup_error:
+                    error.add_note(f"native initialization cleanup: {cleanup_error}")
+                finally:
+                    self.closed = True
                 raise
+            _OWNERS.add(self)
             if capacity == 8 << 30 and ll_world:
                 # LL peers must finish initialization before any payload writes.
                 self.native.barrier()

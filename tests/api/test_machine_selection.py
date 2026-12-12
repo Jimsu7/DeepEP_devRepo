@@ -78,6 +78,7 @@ def test_consensus_rejects_mixed_backends_and_local_errors(monkeypatch):
             return [record, {**record, "selection": {"machine_type": "global_clos"}}]
 
     monkeypatch.setitem(sys.modules, "mpi4py.MPI", SimpleNamespace(Comm=Group))
+    monkeypatch.setattr(_machine, "host_identity", lambda: "one-host")
     with pytest.raises(ValueError, match="different"):
         _machine.select("mesh_clos", Group())
     monkeypatch.setattr(_machine, "detect", lambda _: (_ for _ in ()).throw(ValueError("bad topology")))
@@ -219,9 +220,7 @@ def test_aliases_preserve_defaults_and_reject_conflicts():
 def test_backend_is_selected_once_and_constructor_defaults_are_preserved(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "require_native", lambda _: None, raising=False)
     calls = []
-    monkeypatch.setattr(
-        _machine, "select", lambda *args, **kw: calls.append((args, kw)) or {"machine_type": "mesh_clos"}
-    )
+    monkeypatch.setattr(_machine, "detect", lambda path: calls.append(path) or {"machine_type": "mesh_clos"})
 
     class ElasticBuffer(metaclass=_machine.MachineSelector):
         from deep_ep._compat import public_keywords

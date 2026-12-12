@@ -74,6 +74,9 @@ def _collective_check(runtime, error, signature, operation, phase=0, *, force=Fa
 
 def _check_ht_routes(runtime, operation):
     """Check split peers once, under notify_lock, only when the buffer first uses HT."""
+    # A failed launch may have left peers unable to join another preflight.
+    if runtime.notify_failed:
+        raise RuntimeError("A previous communication launch failed; restart the distributed job")
     if not getattr(runtime, "ht_routes_pending", False):
         return
     error = None
@@ -225,7 +228,7 @@ class ElasticBuffer:
         use sparse channels; DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission.
         All ranks must agree on configuration and collective call order.
         An EP group always preflights HT dispatch parameters and JIT compilation.
-        debug_collectives=True requires a group and adds Notify/Combine preflight checks.
+        debug_collectives=True requires a group and adds Notify/Combine and repeated LL dispatch checks.
         Without a group, checks are local; the caller handles job-wide failure.
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.
@@ -479,19 +482,34 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
-            if runtime.low_latency_comm_args is None:
+            sync_counts = do_cpu_sync is not False
+            if runtime.low_latency_comm_args is None or runtime.debug_collectives:
+                pending = runtime.low_latency_comm_args
                 error = None
                 try:
-                    if not getattr(native, "shmem_dynamic_meta", False):
-                        from ..._jit import preload_mesh
+                    if pending is None:
+                        if not getattr(native, "shmem_dynamic_meta", False):
+                            from ..._jit import preload_mesh
 
-                        preload_mesh(native, low_latency=True)
-                    with npu.stream(runtime.stream):
-                        pending = self._upload_low_latency(native.low_latency_comm_args(runtime.native), hidden.device)
+                            preload_mesh(native, low_latency=True)
+                        with npu.stream(runtime.stream):
+                            table = native.low_latency_comm_args(runtime.native)
+                            pending = self._upload_low_latency(table, hidden.device)
                 except Exception as exc:
                     error = exc
-                _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
-                # Publish only after every rank has translated and uploaded its peer table.
+                # Peers must agree on the packet layout and whether to enter the count all-reduce.
+                signature = [
+                    b,
+                    capacity,
+                    h,
+                    k,
+                    num_experts,
+                    int(hidden.dtype == torch.float16),
+                    int(hidden.dtype == torch.float8_e4m3fn),
+                    int(scales is not None and scales.dtype == torch.int32),
+                    int(sync_counts),
+                ]
+                _collective_check(runtime, error, signature, "Dispatch", phase=2, force=True)
                 runtime.low_latency_comm_args = pending
             producer = EventHandle()
             with npu.stream(runtime.stream):
@@ -504,7 +522,7 @@ class ElasticBuffer:
                 retained = (hidden, indices, topk_weights) + (() if scales is None else (scales,))
                 runtime.notify_inflight = retained
                 try:
-                    rows = self._notify_low_latency(indices, num_experts) if do_cpu_sync is not False else None
+                    rows = self._notify_low_latency(indices, num_experts) if sync_counts else None
                     c = plan["capacity_rows"]
                     output_rows = (
                         runtime.world_size * capacity * min(k, num_experts // runtime.world_size) if rows is None else c
@@ -776,8 +794,6 @@ class ElasticBuffer:
             _check_ht_routes(runtime, "Dispatch")
             error, signature = None, []
             try:
-                if runtime.notify_failed:
-                    raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 for name, value in (
                     ("async_with_compute_stream", async_with_compute_stream),
                     ("allocate_on_comm_stream", allocate_on_comm_stream),
@@ -1098,8 +1114,6 @@ class ElasticBuffer:
             _check_ht_routes(runtime, "Combine")
             error, signature, retained = None, [], ()
             try:
-                if runtime.notify_failed:
-                    raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 if type(async_with_compute_stream) is not bool or type(allocate_on_comm_stream) is not bool:
                     raise TypeError("Stream options must be bool")
                 if bias is not None:
@@ -1366,8 +1380,6 @@ class ElasticBuffer:
             signature = []
             error = None
             try:
-                if runtime.notify_failed:
-                    raise RuntimeError("A previous notify launch failed; recreate the distributed job")
                 if rank_dedup is None:
                     rank_dedup = getattr(self, "_notify_rank_dedup", runtime.world_size in (8, 16))
                 if type(rank_dedup) is not bool:

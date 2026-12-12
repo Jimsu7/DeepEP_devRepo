@@ -25,6 +25,9 @@
 namespace deepep {
 namespace {
 
+// HT groups consecutive EP ranks, regardless of host boundaries.
+constexpr int kRanksPerMesh = 8;
+
 void check(int status, const char* operation)
 {
     if (status != 0) {
@@ -67,9 +70,9 @@ std::string check_clos_qps(uint32_t rank, uint32_t lanes)
     using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
     const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
     if (!get_layer) return "Cannot verify cross-host Clos routes: SHMEM lacks aclshmemx_get_qp_net_layer";
-    for (uint32_t lane = 0; lane < 8U; ++lane) {
+    for (uint32_t lane = 0; lane < kRanksPerMesh; ++lane) {
         if (!(lanes & (1U << lane))) continue;
-        const uint32_t peer = rank / 8U * 8U + lane;
+        const uint32_t peer = rank / kRanksPerMesh * kRanksPerMesh + lane;
         aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
         const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, 0U, &layer);
         if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
@@ -151,18 +154,24 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("peer-table requires EP2/4/8/16/32/64/128/256/512");
     }
     shared_jetty_ = udma && !options.dedicated_peer_qp;
+    bool cross_host = false;
     if (!host_ids.empty()) {
         if (!peer_table_ || host_ids.size() != static_cast<size_t>(size))
             throw std::invalid_argument("host_ids requires one ID per Mesh+Clos UDMA rank");
-        // LL classifies every destination group. HT only needs lanes in this rank's group.
-        const bool can_use_ll = !combine_only && bytes == (8ULL << 30) && size >= 16 && size <= 256;
+        // All ranks must agree on the queue mode, even if only one Mesh spans hosts.
+        bool split_mesh = false;
+        const int local_mesh = rank / kRanksPerMesh;
         for (int peer = 0; peer < size; ++peer) {
-            if (host_ids[peer] != host_ids[peer / 8 * 8]) {
-                shared_jetty_ = false;
-                if (can_use_ll) ll_split_groups_ |= 1U << (peer / 8);
-            }
-            if (peer / 8 == rank / 8 && host_ids[peer] != host_ids[rank]) cross_host_lanes_ |= 1U << (peer % 8);
+            const int mesh = peer / kRanksPerMesh;
+            if (host_ids[peer] != host_ids[mesh * kRanksPerMesh]) split_mesh = true;
+            if (host_ids[peer] == host_ids[rank]) continue;
+            cross_host = true;
+            if (mesh == local_mesh) cross_host_lanes_ |= 1U << (peer % kRanksPerMesh);
         }
+        if (split_mesh) shared_jetty_ = false;
+        // LL needs MTE only. Defer the collective QP0 check until the first HT call.
+        const bool can_use_ll = !combine_only && bytes == (8ULL << 30) && size >= 16 && size <= 256;
+        ht_routes_pending_ = split_mesh && can_use_ll;
     }
     InstanceLock guard(instance_mutex());
     if ((megamoe || megamoe_train || mpi) && deepep_has_instances())
@@ -283,13 +292,13 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
-        if (!host_ids.empty() && !shared_jetty_ && peer_access_error_.empty()) {
-            // Both paths need mapped peer memory. Only HT uses the peer's QP0.
+        if (cross_host && peer_access_error_.empty()) {
+            // Inter-group traffic also needs MTE, even with a full Mesh on each host.
             if (aclshmemx_instance_ctx_set(instance_id_) != 0)
                 peer_access_error_ = "Cannot select SHMEM instance for peer access";
             else
                 peer_access_error_ = check_peer_access(rank, size, ACLSHMEM_TRANSPORT_MTE);
-            if (!ll_split_groups_ && peer_access_error_.empty())
+            if (!ht_routes_pending_ && peer_access_error_.empty())
                 peer_access_error_ = check_clos_qps(rank, cross_host_lanes_);
         }
         bytes_ = bytes;
@@ -500,13 +509,24 @@ void Session::barrier()
 
 void Session::close()
 {
+    release_resources(true);
+}
+
+void Session::abort_initialization()
+{
+    // Peer admission failed. Skip the device barrier but keep SHMEM's collective cleanup.
+    release_resources(false);
+}
+
+void Session::release_resources(bool synchronize)
+{
     InstanceLock guard(instance_mutex());
     if (closed_) {
         return;
     }
     check_context();
     select_instance(instance_id_);
-    deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
+    if (synchronize) deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
     if (workspace_ != nullptr && !use_1g_huge_pages_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;

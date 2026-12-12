@@ -1,25 +1,7 @@
 """Single-host MESH_PCIE policy over the existing MTE V1/V2 kernels."""
 
 from ..direct import api
-from ..._machine import gather_records, host_identity
-
-
-def prepare(group, options):
-    if group is None:
-        raise ValueError("mesh_pcie requires an EP ProcessGroup or MPI communicator")
-    error, host = None, None
-    try:
-        if options.get("udma_schedule", "peer") != "peer":
-            raise ValueError("mesh_pcie does not support the UDMA token schedule")
-        host = host_identity()
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-    records = gather_records(group, {"host": host, "error": error})
-    errors = [(rank, record["error"]) for rank, record in enumerate(records) if record["error"]]
-    if errors:
-        raise RuntimeError(f"mesh_pcie preflight failed collectively: {errors}")
-    if len({record["host"] for record in records}) != 1:
-        raise ValueError("mesh_pcie MTE requires all EP ranks on the same host")
+from ..._machine import gather_records
 
 
 class _MappedMte:

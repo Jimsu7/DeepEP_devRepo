@@ -55,6 +55,7 @@ def _selection_worker(rank, store, result_dir):
 
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     results = []
+    _machine.host_identity = lambda: "same-host"
     try:
         # A subgroup must be passed through, not silently replaced by WORLD.
         group = dist.new_group([0, 1], backend="gloo", timeout=timedelta(seconds=30))
@@ -85,7 +86,7 @@ def _selection_worker(rank, store, result_dir):
 
             patch.setattr(_machine, "detect", detect_pod)
             with pytest.raises(ValueError, match="cross-host EP.*V1"):
-                _machine.select("mesh_clos", group, allow_cross_host_mesh=rank == 0)
+                _machine.select("mesh_clos", group, is_elastic_buffer=rank == 0)
             selected = _machine.select("auto" if rank == 0 else "pod", group)
             assert selected["machine_type"] == "mesh_clos"
             assert selected["cross_host"] is True and selected["ranks_per_host"] == [1, 1]
@@ -129,17 +130,15 @@ def _selection_worker(rank, store, result_dir):
                             assert instance.machine_type == expected
                             if expected != "mesh_clos":
                                 assert instance.transport == ("mte" if expected == "mesh_pcie" else "udma")
+                with pytest.raises(RuntimeError, match=r"selection failed collectively.*\(0, .*UDMA token schedule"):
+                    api(group, machine_type="mesh_pcie", udma_schedule="token" if rank == 0 else "peer")
+            patch.setattr(_machine, "host_identity", lambda: f"host-{rank}")
+            with pytest.raises(ValueError, match="cross-host EP.*mesh_pcie"):
+                deep_ep.ElasticBuffer(group, machine_type="mesh_pcie")
         assert _machine.select("mesh_clos", group)["machine_type"] == "mesh_clos"
         results.append("legacy_transport_ignored_collectively")
         from types import SimpleNamespace
 
-        _card_adapter.host_identity = lambda: "same-host"
-        _card_adapter.prepare(group, {})
-        with pytest.raises(RuntimeError, match="preflight failed collectively"):
-            _card_adapter.prepare(group, {"udma_schedule": "token" if rank == 0 else "peer"})
-        _card_adapter.host_identity = lambda: f"host-{rank}"
-        with pytest.raises(ValueError, match="same host"):
-            _card_adapter.prepare(group, {})
         aborted = []
         instance = _card_adapter._MappedMte()
         instance._native = SimpleNamespace(
@@ -198,10 +197,11 @@ def test_two_rank_gloo_selection(tmp_path):
         ]
 
 
-def test_real_mpi_communicator_selection():
+def test_real_mpi_communicator_selection(monkeypatch):
     pytest.importorskip("torch.distributed")
     mpi = pytest.importorskip("mpi4py.MPI")
     from deep_ep import _machine
 
+    monkeypatch.setattr(_machine, "host_identity", lambda: "same-host")
     for kind in ("mesh_clos", "global_clos", "mesh_pcie"):
         assert _machine.select(kind, mpi.COMM_SELF)["machine_type"] == kind

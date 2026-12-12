@@ -44,6 +44,8 @@ public:
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier();
     void close();
+    // Collective rollback before any device work has been submitted.
+    void abort_initialization();
     bool closed() const
     {
         return closed_;
@@ -104,9 +106,9 @@ public:
     {
         return cross_host_lanes_;
     }
-    uint32_t ll_split_groups() const
+    bool ht_routes_pending() const
     {
-        return ll_split_groups_;
+        return ht_routes_pending_;
     }
     void check_ht_routes() const;
     bool peer_table() const
@@ -147,6 +149,7 @@ private:
     Session() = default;
 #endif
     void check_context() const;
+    void release_resources(bool synchronize);
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
     uint32_t instance_id_ = 0;
@@ -168,8 +171,8 @@ private:
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;
     bool shared_jetty_ = false;
+    bool ht_routes_pending_ = false;
     uint32_t cross_host_lanes_ = 0;
-    uint32_t ll_split_groups_ = 0;
     bool peer_table_ = false;
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;

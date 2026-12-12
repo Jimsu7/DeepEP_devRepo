@@ -102,7 +102,6 @@ void bind_low_latency(py::module_& module)
         args.rankSize = session.world();
         args.localRank = session.rank() % 8;
         args.localRankSize = 8;
-        args.splitGroupMask = session.ll_split_groups();
         args.peerMemBytes = session.capacity();
         args.fftsVal = shmemx_get_ffts_config();
         for (int peer = 0; peer < session.world(); ++peer) {

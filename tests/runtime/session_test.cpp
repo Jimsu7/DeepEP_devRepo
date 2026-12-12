@@ -163,6 +163,7 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
     aclshmemx_instance_ctx_set(attr->instance_id);
     transports.fill(ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA);
     if (fault == "no-mapping") transports[1] = ACLSHMEM_TRANSPORT_UDMA;
+    if (fault == "no-remote-mapping") transports[8] = ACLSHMEM_TRANSPORT_UDMA;
     g_state = {attr->my_pe, attr->n_pes, transports.data()};
 #ifdef TEST_SHMEM_RUNTIME_CONFIG
     if (qp_count) {
@@ -278,6 +279,15 @@ extern "C" void deepep_instance_sync_do(void*, uint32_t id, uint64_t, bool)
     ++barriers;
 }
 
+void check_admission_rollback(deepep::Session& session)
+{
+    const int barriers_before = barriers, frees_before = frees, finalized_before = finalized;
+    session.abort_initialization();
+    session.close();
+    assert(session.closed() && barriers == barriers_before);
+    assert(frees == frees_before + 1 && finalized == finalized_before + 1);
+}
+
 void test_split_mesh(bool missing_symbol)
 {
     const char* addr = "tcp://127.0.0.1:19091";
@@ -290,7 +300,7 @@ void test_split_mesh(bool missing_symbol)
         auto split = open(0, {0, 1});
         assert(!split.shared_jetty() && !shared_jetty && !split.sparse_qp_enabled());
         assert(split.peer_access_error().find("g_state") != std::string::npos);
-        split.close();
+        check_admission_rollback(split);
         auto local = open(0, {});
         assert(local.shared_jetty() && shared_jetty && local.peer_access_error().empty());
         local.close();
@@ -336,14 +346,24 @@ void test_split_mesh(bool missing_symbol)
                     }
                     assert(masks[peer] == mask);
                 }
-                assert(!s.ll_split_groups() && s.cross_host_lanes() == lanes && route_queries == expected);
+                assert(!s.ht_routes_pending() && s.cross_host_lanes() == lanes && route_queries == expected);
                 s.close();
             }
         }
     }
-    auto local = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1});
-    assert(local.shared_jetty() && shared_jetty && route_queries.empty() && !local.cross_host_lanes());
-    local.close();
+    const std::vector<uint32_t> hosts{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    auto aligned = open(0, hosts);
+    assert(aligned.shared_jetty() && shared_jetty && route_queries.empty() && !aligned.cross_host_lanes());
+    assert(aligned.peer_access_error().empty());
+    const int before_close = barriers;
+    aligned.close();
+    assert(barriers == before_close + 1);
+    fault = "no-remote-mapping";
+    auto missing = open(0, hosts);
+    assert(missing.shared_jetty() && route_queries.empty());
+    assert(missing.peer_access_error().find("without MTE mappings: 8") != std::string::npos);
+    check_admission_rollback(missing);
+    fault.clear();
     // Rank zero sees the same local peers, but the other logical group's placement changed.
     auto first = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2});
     fails([&] { open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2}); });
@@ -353,12 +373,12 @@ void test_split_mesh(bool missing_symbol)
     auto unmapped = open(0, {0, 1});
     assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
     assert(route_queries.empty());
-    unmapped.close();
+    check_admission_rollback(unmapped);
     for (const auto* error : {"query", "unset", "mesh"}) {
         fault = error;
         auto s = open(0, {0, 1});
         assert(s.peer_access_error().find("peer 1 on QP0") != std::string::npos);
-        s.close();
+        check_admission_rollback(s);
     }
     assert(!deepep_has_instances());
 }
@@ -373,10 +393,16 @@ void test_split_ll()
         return deepep::Session(0, expected_world, capacity, "tcp://127.0.0.1:19091", 30, true, false, false,
                                combine_only, false, {}, false, hosts);
     };
-    std::vector<uint32_t> hosts(16, 0);
+    std::vector<uint32_t> hosts{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    auto aligned = open(hosts);
+    assert(!aligned.ht_routes_pending() && aligned.shared_jetty() && route_queries.empty());
+    assert(aligned.peer_access_error().empty());
+    // A failure reported by another rank also requires rollback on this rank.
+    check_admission_rollback(aligned);
+    hosts.assign(16, 0);
     hosts[15] = 1;
     auto other = open(hosts);
-    assert(other.ll_split_groups() == 2U && !other.cross_host_lanes() && !other.shared_jetty());
+    assert(other.ht_routes_pending() && !other.cross_host_lanes() && !other.shared_jetty());
     other.check_ht_routes();
     assert(route_queries.empty());
     other.close();
@@ -384,30 +410,30 @@ void test_split_ll()
     hosts[1] = 1;
     fault = "mesh";
     auto both = open(hosts);
-    assert(both.ll_split_groups() == 3U && both.peer_access_error().empty() && route_queries.empty());
+    assert(both.ht_routes_pending() && both.peer_access_error().empty() && route_queries.empty());
     fails([&] { both.check_ht_routes(); });
     assert(route_queries.size() == 1 && route_queries[0].first == 1);
     fault.clear();
     both.check_ht_routes();
     both.close();
     auto ht = open(hosts, true);
-    assert(!ht.ll_split_groups() && route_queries.size() == 1);
+    assert(!ht.ht_routes_pending() && route_queries.size() == 1);
     ht.close();
 
     fault = "no-mapping";
     auto unmapped = open(hosts);
     assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
-    unmapped.close();
+    check_admission_rollback(unmapped);
     fault.clear();
     hosts.assign(256, 0);
     hosts.back() = 1;
     auto largest = open(hosts);
-    assert(largest.ll_split_groups() == (1U << 31));
+    assert(largest.ht_routes_pending() && !largest.shared_jetty());
     largest.close();
     hosts.assign(512, 0);
     hosts.back() = 1;
     auto ht_only = open(hosts);
-    assert(!ht_only.ll_split_groups() && !ht_only.shared_jetty());
+    assert(!ht_only.ht_routes_pending() && !ht_only.shared_jetty());
     ht_only.close();
 }
 
