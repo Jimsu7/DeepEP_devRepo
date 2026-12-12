@@ -98,6 +98,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("udma") = false, py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
              py::arg("host_ids") = std::vector<uint32_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("barrier", &deepep::Session::barrier, py::call_guard<py::gil_scoped_release>())
+        .def("check_ht_routes", &deepep::Session::check_ht_routes, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("ll_split_groups", &deepep::Session::ll_split_groups)
         .def("close", &deepep::Session::close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("instance_id", &deepep::Session::instance_id)
         .def_property_readonly("closed", &deepep::Session::closed)

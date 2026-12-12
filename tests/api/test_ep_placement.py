@@ -203,7 +203,7 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
     group = ep_group(host_layout)
     world = len(host_layout)
     close = Mock()
-    runtime = Mock(return_value=SimpleNamespace(peer_access_error="", close=close))
+    runtime = Mock(return_value=SimpleNamespace(peer_access_error="", ll_split_groups=0, close=close))
     combine = Mock(return_value=runtime.return_value)
     native = SimpleNamespace(
         next_instance_id=lambda: 0,

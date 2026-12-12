@@ -104,6 +104,11 @@ public:
     {
         return cross_host_lanes_;
     }
+    uint32_t ll_split_groups() const
+    {
+        return ll_split_groups_;
+    }
+    void check_ht_routes() const;
     bool peer_table() const
     {
         return peer_table_;
@@ -164,6 +169,7 @@ private:
     bool sparse_qp_enabled_ = false;
     bool shared_jetty_ = false;
     uint32_t cross_host_lanes_ = 0;
+    uint32_t ll_split_groups_ = 0;
     bool peer_table_ = false;
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;

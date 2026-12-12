@@ -61,15 +61,12 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
 }
 
 // The group-local sender and forwarder both use the peer's QP0.
-std::string check_split_routes(uint32_t instance, uint32_t rank, uint32_t world, uint32_t lanes)
+std::string check_clos_qps(uint32_t rank, uint32_t lanes)
 {
+    if (!lanes) return {};
     using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
     const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
     if (!get_layer) return "Cannot verify cross-host Clos routes: SHMEM lacks aclshmemx_get_qp_net_layer";
-    if (aclshmemx_instance_ctx_set(instance) != 0) return "Cannot select SHMEM instance for cross-host Clos routes";
-    // Notify and completion flags still use mapped peer memory, even with a Clos payload.
-    auto error = check_peer_access(rank, world, ACLSHMEM_TRANSPORT_MTE);
-    if (!error.empty()) return error;
     for (uint32_t lane = 0; lane < 8U; ++lane) {
         if (!(lanes & (1U << lane))) continue;
         const uint32_t peer = rank / 8U * 8U + lane;
@@ -142,8 +139,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : (megamoe_train ? 1024 : 512)) ||
         (!megamoe && !megamoe_train && (size & (size - 1))) || rank < 0 || rank >= size || bytes < alignment ||
-        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 ||
-        timeout > 3600 || (megamoe && mpi) ||
+        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 || timeout > 3600 || (megamoe && mpi) ||
         (!mpi && uid_bytes.empty() &&
          (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
           endpoint.find('\0') != std::string::npos))) {
@@ -158,9 +154,13 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     if (!host_ids.empty()) {
         if (!peer_table_ || host_ids.size() != static_cast<size_t>(size))
             throw std::invalid_argument("host_ids requires one ID per Mesh+Clos UDMA rank");
-        // Jetty sharing is a group-wide SDK setting. Each rank needs only its own eight-lane mask.
+        // LL classifies every destination group. HT only needs lanes in this rank's group.
+        const bool can_use_ll = !combine_only && bytes == (8ULL << 30) && size >= 16 && size <= 256;
         for (int peer = 0; peer < size; ++peer) {
-            if (host_ids[peer] != host_ids[peer / 8 * 8]) shared_jetty_ = false;
+            if (host_ids[peer] != host_ids[peer / 8 * 8]) {
+                shared_jetty_ = false;
+                if (can_use_ll) ll_split_groups_ |= 1U << (peer / 8);
+            }
             if (peer / 8 == rank / 8 && host_ids[peer] != host_ids[rank]) cross_host_lanes_ |= 1U << (peer % 8);
         }
     }
@@ -283,8 +283,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
-        if (!host_ids.empty() && !shared_jetty_ && peer_access_error_.empty())
-            peer_access_error_ = check_split_routes(instance_id_, rank, size, cross_host_lanes_);
+        if (!host_ids.empty() && !shared_jetty_ && peer_access_error_.empty()) {
+            // Both paths need mapped peer memory. Only HT uses the peer's QP0.
+            if (aclshmemx_instance_ctx_set(instance_id_) != 0)
+                peer_access_error_ = "Cannot select SHMEM instance for peer access";
+            else
+                peer_access_error_ = check_peer_access(rank, size, ACLSHMEM_TRANSPORT_MTE);
+            if (!ll_split_groups_ && peer_access_error_.empty())
+                peer_access_error_ = check_clos_qps(rank, cross_host_lanes_);
+        }
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
         rank_ = rank;
@@ -472,6 +479,15 @@ uintptr_t Session::workspace_address() const
 {
     check_context();
     return reinterpret_cast<uintptr_t>(workspace_);
+}
+
+void Session::check_ht_routes() const
+{
+    InstanceLock guard(instance_mutex());
+    check_context();
+    select_instance(instance_id_);
+    const auto error = check_clos_qps(rank_, cross_host_lanes_);
+    if (!error.empty()) throw std::runtime_error(error);
 }
 
 void Session::barrier()

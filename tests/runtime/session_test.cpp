@@ -289,7 +289,7 @@ void test_split_mesh(bool missing_symbol)
     if (missing_symbol) {
         auto split = open(0, {0, 1});
         assert(!split.shared_jetty() && !shared_jetty && !split.sparse_qp_enabled());
-        assert(split.peer_access_error().find("aclshmemx_get_qp_net_layer") != std::string::npos);
+        assert(split.peer_access_error().find("g_state") != std::string::npos);
         split.close();
         auto local = open(0, {});
         assert(local.shared_jetty() && shared_jetty && local.peer_access_error().empty());
@@ -336,7 +336,7 @@ void test_split_mesh(bool missing_symbol)
                     }
                     assert(masks[peer] == mask);
                 }
-                assert(s.cross_host_lanes() == lanes && route_queries == expected);
+                assert(!s.ll_split_groups() && s.cross_host_lanes() == lanes && route_queries == expected);
                 s.close();
             }
         }
@@ -363,12 +363,64 @@ void test_split_mesh(bool missing_symbol)
     assert(!deepep_has_instances());
 }
 
+void test_split_ll()
+{
+    const uint64_t capacity = 8ULL << 30;
+    expected_bytes = capacity + (2ULL << 20);
+    auto open = [&](const std::vector<uint32_t>& hosts, bool combine_only = false) {
+        route_queries.clear();
+        expected_world = static_cast<int>(hosts.size());
+        return deepep::Session(0, expected_world, capacity, "tcp://127.0.0.1:19091", 30, true, false, false,
+                               combine_only, false, {}, false, hosts);
+    };
+    std::vector<uint32_t> hosts(16, 0);
+    hosts[15] = 1;
+    auto other = open(hosts);
+    assert(other.ll_split_groups() == 2U && !other.cross_host_lanes() && !other.shared_jetty());
+    other.check_ht_routes();
+    assert(route_queries.empty());
+    other.close();
+
+    hosts[1] = 1;
+    fault = "mesh";
+    auto both = open(hosts);
+    assert(both.ll_split_groups() == 3U && both.peer_access_error().empty() && route_queries.empty());
+    fails([&] { both.check_ht_routes(); });
+    assert(route_queries.size() == 1 && route_queries[0].first == 1);
+    fault.clear();
+    both.check_ht_routes();
+    both.close();
+    auto ht = open(hosts, true);
+    assert(!ht.ll_split_groups() && route_queries.size() == 1);
+    ht.close();
+
+    fault = "no-mapping";
+    auto unmapped = open(hosts);
+    assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+    unmapped.close();
+    fault.clear();
+    hosts.assign(256, 0);
+    hosts.back() = 1;
+    auto largest = open(hosts);
+    assert(largest.ll_split_groups() == (1U << 31));
+    largest.close();
+    hosts.assign(512, 0);
+    hosts.back() = 1;
+    auto ht_only = open(hosts);
+    assert(!ht_only.ll_split_groups() && !ht_only.shared_jetty());
+    ht_only.close();
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
     // Most lifecycle cases exercise the explicit dense compatibility path.
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
+    if (mode == "split-ll") {
+        test_split_ll();
+        return 0;
+    }
     if (mode == "split-mesh" || mode == "split-no-query") {
         test_split_mesh(mode == "split-no-query");
         return 0;

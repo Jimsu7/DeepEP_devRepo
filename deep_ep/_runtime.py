@@ -319,6 +319,7 @@ class Runtime:
             _OWNERS.add(self)
             peer_error = getattr(self.native, "peer_access_error", "")
             try:
+                self.ht_routes_pending = bool(hosts and self.native.ll_split_groups)
                 if hosts:
                     # Even ranks in intact groups must see a split peer's admission failure.
                     errors = gather_records(group, peer_error)

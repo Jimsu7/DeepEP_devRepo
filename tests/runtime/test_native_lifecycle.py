@@ -66,6 +66,7 @@ def _build_lifecycle(tmp_path_factory, *options):
         "instance-limit",
         "udma",
         "split-mesh",
+        "split-ll",
         "megamoe",
         "megamoe-train",
         "low-latency",

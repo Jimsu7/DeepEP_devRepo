@@ -123,7 +123,7 @@ struct CommArgs {
     uint64_t udmaRegistrationGeneration = 0U;
     uint64_t peerMemBytes = 0U;
     int32_t commDomain = 0;
-    uint32_t reserved0 = 0U;
+    uint32_t splitGroupMask = 0U;  // Bit i marks an eight-rank group spread across hosts.
     // Unused ABI tail; kept zero by the Host.
     GM_ADDR reservedAddresses[4] = {};
     uint32_t reservedConfig[2] = {};
