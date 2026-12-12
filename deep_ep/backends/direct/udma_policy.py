@@ -200,18 +200,16 @@ class UdmaPolicy:
 
     def bind_group(self, group):
         """Collect host identities once at construction, in EP-rank order."""
-        from pathlib import Path
-        import uuid
-        from ..._machine import gather_records
+        from ..._machine import gather_records, host_identity, placement_hosts
 
-        # Boot identity is shared across containers on the same Linux host.
-        # Never guess G from the process count or a user-overridden hostname.
-        try:
-            host = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-            identity = str(host) if host.int else None
-        except (OSError, ValueError):
-            identity = None
-        hosts = gather_records(group, identity)
+        hosts = placement_hosts(group, "global_clos")
+        if not hosts:
+            # Direct construction and reinitialization bypass the machine selector.
+            try:
+                identity = host_identity()
+            except (OSError, ValueError):
+                identity = None
+            hosts = gather_records(group, identity)
         if len(hosts) != self.world_size:
             raise ValueError("topology records do not match the EP group")
         size = _contiguous_group_size(hosts)

@@ -1063,12 +1063,12 @@ __aicore__ inline void ReduceGateway(GM_ADDR workspace, GM_ADDR input, GlobalTen
         }
     }
 }
-__aicore__ inline bool UseLocalMte(uint32_t rank_num)
+__aicore__ inline bool UseLocalMte(const CombineTiling& tiling, uint32_t lane)
 {
 #ifdef DEEPEP_COMBINE_EP8
     return true;
 #else
-    return rank_num >= 64U;
+    return tiling.rank_num >= 64U && (tiling.cross_host_lanes & (1U << (lane % 8U))) == 0U;
 #endif
 }
 // Local/MESH copies use separate payload banks, never the gather metadata UB.
@@ -1284,7 +1284,7 @@ __aicore__ inline void SendPartial(GM_ADDR workspace, GM_ADDR input, GlobalTenso
     const uint64_t source_task_base = uint64_t(destination_rank) * tiling.forward_row_capacity;
     const bool remote_destination = destination_rank != tiling.rank_id;
     const bool use_mte =
-        UseEp8ReturnPipeline(tiling) ? !remote_destination : UseLocalMte(tiling.rank_num) || !remote_destination;
+        !remote_destination || (!UseEp8ReturnPipeline(tiling) && UseLocalMte(tiling, destination_rank));
     LocalPutBatch batch;
     if (!use_mte)
         batch.Init(workspace, destination_rank, tiling.hidden_size * 2U, wqe_scratch_ub, UseEp8ReturnPipeline(tiling));
@@ -2326,8 +2326,8 @@ __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward
         profile.Set(diagnostics::GatherEnd, profile.Get(diagnostics::ProducerBegin));
     }
 #endif
-    const bool local_mte = UseLocalMte(tiling.rank_num);
-    // Each local core owns one MESH peer's QP0 or MTE stream, including its final drain.
+    // One lane owns the peer's gather, return, completion and final drain.
+    const bool local_mte = UseLocalMte(tiling, core_id);
 #ifdef DEEPEP_COMBINE_EP8
     if (false) {
 #else

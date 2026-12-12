@@ -14,6 +14,10 @@ import pytest
 
 @pytest.fixture(scope="module")
 def lifecycle_binary(tmp_path_factory):
+    return _build_lifecycle(tmp_path_factory, "-rdynamic", "-DTEST_SPLIT_PEER_MASKS")
+
+
+def _build_lifecycle(tmp_path_factory, *options):
     root = Path(__file__).resolve().parents[2]
     compiler = shutil.which("g++")
     if sys.platform != "linux" or compiler is None or not (root / "csrc").is_dir():
@@ -27,11 +31,13 @@ def lifecycle_binary(tmp_path_factory):
             "-Wextra",
             "-Werror",
             "-O2",
+            *options,
             "-I" + str(root / "tests/runtime/stubs"),
             "-I" + str(root / "csrc"),
             str(root / "csrc/runtime/session.cpp"),
             str(root / "csrc/runtime/instances.cpp"),
             str(root / "tests/runtime/session_test.cpp"),
+            "-ldl",
             "-o",
             str(binary),
         ],
@@ -59,6 +65,8 @@ def lifecycle_binary(tmp_path_factory):
         "multi-init-fault",
         "instance-limit",
         "udma",
+        "split-mesh",
+        "split-ll",
         "megamoe",
         "megamoe-train",
         "low-latency",
@@ -93,6 +101,16 @@ def lifecycle_binary(tmp_path_factory):
 )
 def test_native_lifecycle_faults(lifecycle_binary, case):
     result = subprocess.run([lifecycle_binary, case], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("export_symbols", [False, True])
+def test_split_mesh_runtime_config(tmp_path_factory, export_symbols):
+    # Without -rdynamic the SDK doubles are linked but invisible to dlsym.
+    options = ("-rdynamic", "-DTEST_SPLIT_PEER_MASKS") if export_symbols else ()
+    binary = _build_lifecycle(tmp_path_factory, "-DTEST_SHMEM_RUNTIME_CONFIG", *options)
+    case = "split-mesh" if export_symbols else "split-no-query"
+    result = subprocess.run([binary, case], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
 

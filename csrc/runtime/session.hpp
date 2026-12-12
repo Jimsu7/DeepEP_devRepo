@@ -34,14 +34,18 @@ public:
     static constexpr int64_t kMegaMoeCapacityLimit = 1LL << 30;
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
-            const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false);
+            const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false,
+            const std::vector<uint32_t>& host_ids = {});
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
-            const SessionOptions& options, const std::vector<uint8_t>& uid_bytes = {});
+            const SessionOptions& options, const std::vector<uint8_t>& uid_bytes = {},
+            const std::vector<uint32_t>& host_ids = {});
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier();
     void close();
+    // Collective rollback before any device work has been submitted.
+    void abort_initialization();
     bool closed() const
     {
         return closed_;
@@ -94,6 +98,19 @@ public:
     {
         return sparse_qp_enabled_;
     }
+    bool shared_jetty() const
+    {
+        return shared_jetty_;
+    }
+    uint32_t cross_host_lanes() const
+    {
+        return cross_host_lanes_;
+    }
+    bool ht_routes_pending() const
+    {
+        return ht_routes_pending_;
+    }
+    void check_ht_routes() const;
     bool peer_table() const
     {
         return peer_table_;
@@ -132,6 +149,7 @@ private:
     Session() = default;
 #endif
     void check_context() const;
+    void release_resources(bool synchronize);
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
     uint32_t instance_id_ = 0;
@@ -152,6 +170,9 @@ private:
     std::string peer_access_error_;
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;
+    bool shared_jetty_ = false;
+    bool ht_routes_pending_ = false;
+    uint32_t cross_host_lanes_ = 0;
     bool peer_table_ = false;
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;

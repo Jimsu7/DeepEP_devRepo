@@ -24,7 +24,9 @@ def select_existing_pod_backend(monkeypatch):
     from deep_ep import buffer
     from deep_ep.buffers import elastic
 
-    monkeypatch.setattr(_machine, "select", lambda *a, **kw: {"machine_type": "mesh_clos", "source": "test"})
+    monkeypatch.setattr(
+        _machine, "_select_with_hosts", lambda *a, **kw: ({"machine_type": "mesh_clos", "source": "test"}, ())
+    )
     monkeypatch.setattr(buffer, "require_native", lambda _: None)
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
 

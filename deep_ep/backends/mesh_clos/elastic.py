@@ -72,6 +72,22 @@ def _collective_check(runtime, error, signature, operation, phase=0, *, force=Fa
         raise ValueError(f"{operation} ranks disagree on call parameters or configured capacity")
 
 
+def _check_ht_routes(runtime, operation):
+    """Check split peers once, under notify_lock, only when the buffer first uses HT."""
+    if not getattr(runtime, "ht_routes_pending", False):
+        return
+    # A failed launch may have left peers unable to join another preflight.
+    if runtime.notify_failed:
+        raise RuntimeError("A previous communication launch failed; restart the distributed job")
+    error = None
+    try:
+        runtime.native.check_ht_routes()
+    except Exception as exc:
+        error = exc
+    _collective_check(runtime, error, [], operation, phase=3, force=True)
+    runtime.ht_routes_pending = False
+
+
 def _payload_empty(shape, *, dtype, device):
     import torch
 
@@ -466,15 +482,25 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
-            if runtime.low_latency_comm_args is None and not getattr(native, "shmem_dynamic_meta", False):
-                error = None
+            if runtime.low_latency_comm_args is None:
+                preload = not getattr(native, "shmem_dynamic_meta", False)
+                error, pending = None, None
                 try:
-                    from ..._jit import preload_mesh
+                    if preload:
+                        from ..._jit import preload_mesh
 
-                    preload_mesh(native, low_latency=True)
+                        preload_mesh(native, low_latency=True)
+                    if runtime.cross_host:
+                        # Agree on remote mappings before any rank enters LL communication.
+                        with npu.stream(runtime.stream):
+                            table = native.low_latency_comm_args(runtime.native)
+                            pending = self._upload_low_latency(table, hidden.device)
                 except Exception as exc:
                     error = exc
-                _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+                if preload or runtime.cross_host:
+                    _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+                if pending is not None:
+                    runtime.low_latency_comm_args = pending
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -759,6 +785,7 @@ class ElasticBuffer:
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
         with runtime.notify_lock:
+            _check_ht_routes(runtime, "Dispatch")
             error, signature = None, []
             try:
                 if runtime.notify_failed:
@@ -1080,6 +1107,7 @@ class ElasticBuffer:
         runtime.ensure_alive()
         native, npu = require_native("ElasticBuffer.combine"), npu_api()
         with runtime.notify_lock:
+            _check_ht_routes(runtime, "Combine")
             error, signature, retained = None, [], ()
             try:
                 if runtime.notify_failed:
@@ -1346,6 +1374,7 @@ class ElasticBuffer:
         native = require_native("ElasticBuffer.dispatch")
         npu = npu_api()
         with runtime.notify_lock:
+            _check_ht_routes(runtime, "Notify")
             signature = []
             error = None
             try:

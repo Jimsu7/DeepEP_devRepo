@@ -53,7 +53,7 @@ def test_invalid_alias_target_is_rejected_at_definition():
 @pytest.mark.parametrize("style", ["upstream", "platform", "both", "positional"])
 def test_pod_constructors_forward_identical_values(monkeypatch, api, style):
     calls = []
-    monkeypatch.setattr(_machine, "select", lambda *a, **kw: {"machine_type": "mesh_clos"})
+    monkeypatch.setattr(_machine, "_select_with_hosts", lambda *a, **kw: ({"machine_type": "mesh_clos"}, ()))
     module = legacy if api == "Buffer" else elastic
     monkeypatch.setattr(module, "require_native", lambda _: None)
     monkeypatch.setattr(module, "warn_unclosed", lambda _: None)
@@ -98,7 +98,6 @@ def test_pod_constructors_forward_identical_values(monkeypatch, api, style):
     ],
 )
 def test_constructor_conflicts_fail_before_native_initialization(monkeypatch, api, kwargs):
-    monkeypatch.setattr(_machine, "select", lambda *a, **kw: {"machine_type": "mesh_clos"})
     module = legacy if api == "Buffer" else elastic
     monkeypatch.setattr(module, "require_native", lambda _: None)
     monkeypatch.setattr(module, "warn_unclosed", lambda _: None)

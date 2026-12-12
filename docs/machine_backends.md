@@ -111,9 +111,33 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
-传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
-再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
-不增加框架进程组，调用方须保证全体 rank 选择一致。
+
+传入 EP 组时，`Buffer` 和 `ElasticBuffer` 在原有的后端选择交换中一并收集各 rank
+的 Linux boot ID 和接口能力。全组先核对探测结果和后端，再用 boot ID 区分同机与跨机。
+同机沿用原有实现。跨机时按以下规则处理。
+
+- **Global Clos** 沿用 Direct UDMA。自动调度复用本次收集的主机信息。
+  如果有 rank 读不到 boot ID，继续使用默认的逻辑分组，不报告主机分布。
+- **Mesh+Clos（Pod）** V2 [`ElasticBuffer`](elastic.md) 的 HT Dispatch 按 `rank // 8` 分组。
+  组内主发送和转发沿用每个对端的 QP0，组间发送保持原样。
+  V1 `Buffer` 仅支持单域，跨机时在构造前报错。
+- **Mesh+PCIe** 只支持同机，跨机时在构造前报错。
+
+跨机时，`buffer.machine_selection` 增加 `cross_host=True` 和 `ranks_per_host`。
+后者按主机在 EP rank 顺序中首次出现的次序，记录各主机参与的 rank 数。
+例如 `A、B、A、A` 对应 `[3, 1]`。同机或未传入组时不增加这两个字段。
+没有 EP 组时保留原有启动方式，由调用方保证各 rank 选择一致。
+
+跨机 Mesh+Clos 的 `rank_hosts` 按 EP rank 顺序记录主机编号。
+例如上面的分布对应 `(0, 1, 0, 0)`。建组时，各 rank 核对 SHMEM 为所有对端
+登记的 MTE 能力。各逻辑组分别位于单台主机时，沿用原有的发送队列配置。
+
+只要一个逻辑组跨越多台主机，整个会话就为不同对端使用独立发送队列。
+HT 还要核对组内跨机对端的 QP0 是否通往 Clos。仅用于 HT 的会话在构造时核对，
+可执行 LL 的会话在首次使用 HT 时核对。
+
+跨机 LL 首次使用时，各 rank 在收发前核对对端地址表的准备结果。
+主机分布不改变原有的 [LL 发送顺序](elastic.md#去重-direct-的发送顺序)。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
