@@ -247,7 +247,7 @@ def select(machine_type="auto", group=None, rootinfo_path=None, *, is_elastic_bu
     return selection
 
 
-def _select_with_hosts(machine_type, group, rootinfo_path, *, is_elastic_buffer, udma_schedule="peer"):
+def _select_with_hosts(machine_type, group, rootinfo_path, *, is_elastic_buffer, options=None):
     """Return the selection and EP-ordered boot IDs from one collective."""
     host, error, result = None, None, None
     try:
@@ -258,8 +258,10 @@ def _select_with_hosts(machine_type, group, rootinfo_path, *, is_elastic_buffer,
             detect(rootinfo_path) if machine_type == "auto" else {"machine_type": machine_type, "source": "explicit"}
         )
         if group is not None:
-            if result["machine_type"] == "mesh_pcie" and udma_schedule != "peer":
-                raise ValueError("mesh_pcie does not support the UDMA token schedule")
+            if result["machine_type"] == "mesh_pcie" and options is not None:
+                from .backends.mesh_pcie import validate_options
+
+                validate_options(options)
             try:
                 host = host_identity()
             except (OSError, ValueError):
@@ -335,7 +337,7 @@ class MachineSelector(type):
             group,
             rootinfo,
             is_elastic_buffer=issubclass(cls, MeshElasticBuffer),
-            udma_schedule=options.get("udma_schedule", "peer"),
+            options=options,
         )
         kind = selection["machine_type"]
         if kind == "mesh_pcie" and group is None:

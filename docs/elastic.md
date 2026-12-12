@@ -84,7 +84,7 @@ LL 按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32
 
 | 项目 | 约束 |
 | --- | --- |
-| EP、token | P=16/32/64/128/256，`0 < B ≤ M ≤ 256` |
+| EP、token | P=16/32/64/128，`0 < B ≤ M ≤ 256` |
 | 容量 | 构造时显式 `num_bytes=8 << 30`，各 rank 相同 |
 | 输入 | BF16/FP16 `[B,H]`，或 FP8 E4M3FN payload 与 scales 元组 |
 | 路由 | int64 `topk_idx [B,K]`；必须传入 FP32 `topk_weights [B,K]` |
@@ -99,14 +99,6 @@ FP8 scales 为连续 `[B,ceil(H/128)]`：INT32 存放四个 per-32 E8M0 scale �
 LL 同样可以使用显式 `rank/world_size`，并设置 `num_bytes=8 << 30`，此时返回容量布局 `[C,H]`。需要精确接收行数 `[R,H]` 时，使用 `group=ep_group` 并保留 `do_cpu_sync=None/True`。`ep_group` 是已初始化的 Gloo/HCCL EP 进程组，由它确定 rank 顺序与规模；两种身份配置不能同时传入。该组负责计数协调，payload 仍由 SHMEM 和 LL kernel 传输。使用结束后，各 rank 集体调用 `buffer.destroy()`。
 
 ### 去重 DIRECT 的发送顺序
-
-当 M > 32 时，LL 按每 8 个连续 rank 划分逻辑组。同组直接发送。一个 token 有多条路由
-指向同一个外组时，先发送给该组中第一个命中的 rank，再由它转发。物理主机分布不改变这一规则。
-例如 EP16 中，rank 0 的一个 token 依次命中 rank 9 和 8，发送顺序为 0 → 9 → 8。
-如果偶数 rank 在 A、奇数 rank 在 B，两次传输都会跨机。
-
-传入 EP 组时，首次 LL Dispatch 在交换地址表准备结果时一并核对输入规格和计数同步方式。
-后续调用复用地址表。`debug_collectives=True` 会在每次 LL Dispatch 时核对这些参数。
 
 去重路径先按原 Token 分类顺序发送第一跳，再发送缓存的 DIRECT 包。小于 EP128 时，DIRECT 从本 server 起按全环轮转；EP128 及以上复用 Combine 的半区交替映射，各半区从本 server 的下一相对位置起轮转。EP128 的 server0 顺序为 `1,9,2,10,3,11,4,12,5,13,6,14,7,15,0,8`。
 

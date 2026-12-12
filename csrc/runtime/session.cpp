@@ -142,7 +142,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : (megamoe_train ? 1024 : 512)) ||
         (!megamoe && !megamoe_train && (size & (size - 1))) || rank < 0 || rank >= size || bytes < alignment ||
-        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 || timeout > 3600 || (megamoe && mpi) ||
+        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 ||
+        timeout > 3600 || (megamoe && mpi) ||
         (!mpi && uid_bytes.empty() &&
          (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
           endpoint.find('\0') != std::string::npos))) {
@@ -237,6 +238,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                 check(set_masks(nullptr, 0U), "aclshmemx_set_udma_peer_qp_masks(clear, MegaMoE)");
             }
         } else if (udma && first) {
+            // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
+            // Serialized operators reuse the bank, not concurrent SQ writers.
             // Each group peer has a different QP0 writer. Split groups need separate send queues.
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
                   "aclshmemx_set_qp_num");

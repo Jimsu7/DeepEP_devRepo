@@ -1,4 +1,4 @@
-# DeepEP 拓扑与后端选择
+# Mesh+PCIe、Mesh+Clos 与 Global Clos
 
 一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
 Mesh+Clos 保留本仓已有的 HT、LL、
@@ -65,8 +65,8 @@ python -u scripts/check_machine.py --physical-devices 0 1 2 3 4 5 6 7 \
 输出文件须不存在。无需编译或加载 native 扩展；代码尚未安装时可加
 `--implementation source` 检查当前 checkout，但这不证明已安装包的版本一致。
 
-这个脚本展示单张卡的分类。它读取 rootinfo/topo，必要时执行限时 5 秒的 DCMI 管理查询。
-传入 EP 组时，Buffer 会在构造后端前检查所有成员是否同机。
+脚本与 Buffer 共用拓扑分类逻辑，只读取 rootinfo/topo，必要时执行限时 5 秒的 DCMI
+管理查询；不导入 Torch，不设置 NPU，不创建 Buffer/SHMEM 会话或分配设备内存。
 卡号必须是物理 chip ID，不是 EP rank 或可见设备的逻辑编号。此检查不验证逻辑卡号映射、
 链路健康或通信正确性。实际任务应使用相同代码、拓扑文件及物理设备，并通过
 `buffer.machine_type` / `buffer.machine_selection` 确认最终选择。多机需每台分别检查。
@@ -130,15 +130,14 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 跨机 Mesh+Clos 的 `rank_hosts` 按 EP rank 顺序记录主机编号。
 例如上面的分布对应 `(0, 1, 0, 0)`。建组时，各 rank 核对 SHMEM 为所有对端
-登记的 MTE 能力。各逻辑组分别位于单台主机时，会话继续共享发送队列。
+登记的 MTE 能力。各逻辑组分别位于单台主机时，沿用原有的发送队列配置。
 
 只要一个逻辑组跨越多台主机，整个会话就为不同对端使用独立发送队列。
 HT 还要核对组内跨机对端的 QP0 是否通往 Clos。仅用于 HT 的会话在构造时核对，
 可执行 LL 的会话在首次使用 HT 时核对。
 
-LL 首次使用时检查每个对端的工作区地址和对齐。容量上限 `M ≤ 32` 时直接发送。
-`M > 32` 时仍按逻辑组转发，组内的主机分布不改变 LL 的发送方式。
-详见 [LL 发送顺序](elastic.md#去重-direct-的发送顺序)。
+跨机 LL 首次使用时，各 rank 在收发前核对对端地址表的准备结果。
+主机分布不改变原有的 [LL 发送顺序](elastic.md#去重-direct-的发送顺序)。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。

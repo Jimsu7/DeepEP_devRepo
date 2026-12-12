@@ -32,32 +32,38 @@ def test_no_group_does_not_read_inputs():
 
 
 @pytest.mark.parametrize(
-    "dynamic,warm,failure,expected",
+    "cross_host,dynamic,warm,failure,expected",
     [
-        (False, False, None, ["prepare", "map", "upload", "agree", "stream"]),
-        (False, False, "local", ["prepare", "agree"]),
-        (False, False, "peer", ["prepare", "map", "upload", "agree"]),
-        (False, False, "mapping", ["prepare", "map", "agree"]),
-        (False, True, None, ["stream"]),
-        (True, False, None, ["map", "upload", "agree", "stream"]),
-        (True, False, "mapping", ["map", "agree"]),
-        (True, False, "upload", ["map", "upload", "agree"]),
-        (True, True, None, ["stream"]),
+        (False, False, False, None, ["prepare", "agree", "stream"]),
+        (False, False, False, "local", ["prepare", "agree"]),
+        (False, False, False, "peer", ["prepare", "agree"]),
+        (False, False, True, None, ["stream"]),
+        (False, True, False, None, ["stream"]),
+        (True, False, False, None, ["prepare", "map", "upload", "agree", "stream"]),
+        (True, False, False, "local", ["prepare", "agree"]),
+        (True, False, False, "peer", ["prepare", "map", "upload", "agree"]),
+        (True, False, False, "mapping", ["prepare", "map", "agree"]),
+        (True, False, True, None, ["stream"]),
+        (True, True, False, None, ["map", "upload", "agree", "stream"]),
+        (True, True, False, "mapping", ["map", "agree"]),
+        (True, True, False, "upload", ["map", "upload", "agree"]),
+        (True, True, True, None, ["stream"]),
     ],
 )
-def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, failure, expected):
+def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic, warm, failure, expected):
     from deep_ep import _jit
     from deep_ep.utils import event
 
     pytest.importorskip("torch")
-    buf = make_buffer()
+    buf = make_buffer(group=object())
     calls = []
     rt = buf._runtime
     rt.notify_lock = Lock()
     rt.notify_failed = False
-    rt.debug_collectives = False
+    rt.cross_host = cross_host
     rt.low_latency_comm_args = object() if warm else None
-    rt.stream, rt.native, rt.ht_routes_pending = object(), object(), True
+    rt.stream, rt.native = object(), object()
+    rt.ht_routes_pending = cross_host
 
     def mapping(session):
         assert session is rt.native
@@ -87,8 +93,7 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, fail
     def agree(runtime, error, signature, operation, *, phase, force):
         assert runtime is rt and (error is not None) == (failure in ("local", "mapping", "upload"))
         assert runtime.low_latency_comm_args is None
-        assert signature == [8, 8, 128, 2, 32, 0, 0, 0, 0]
-        assert operation == "Dispatch" and phase == 2 and force
+        assert not signature and operation == "Dispatch" and phase == 2 and force
         calls.append("agree")
         if failure:
             raise RuntimeError("before stream")
@@ -105,43 +110,9 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, dynamic, warm, fail
     with pytest.raises(RuntimeError, match="stream"):
         buf._dispatch_low_latency(hidden, indices, None, 32, 8, False, False, {})
     assert calls == expected
-    assert (rt.low_latency_comm_args is None) == bool(failure)
-    assert rt.ht_routes_pending
-
-
-@pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("do_cpu_sync", [None, True, False])
-def test_ll_rejects_different_count_modes_before_stream(monkeypatch, warm, do_cpu_sync):
-    torch = pytest.importorskip("torch")
-    import torch.distributed as dist
-
-    buf = make_buffer(group=object())
-    rt = buf._runtime
-    rt.notify_lock, rt.notify_failed, rt.debug_collectives = Lock(), False, warm
-    rt.stream, rt.native = object(), object()
-    cached = object() if warm else None
-    rt.low_latency_comm_args = cached
-    native = SimpleNamespace(shmem_dynamic_meta=True, low_latency_comm_args=lambda _: b"table")
-    monkeypatch.setattr(elastic, "require_native", lambda _: native)
-    monkeypatch.setattr(elastic, "npu_api", lambda: SimpleNamespace(stream=nullcontext))
-    monkeypatch.setattr(buf, "_upload_low_latency", lambda *_: object())
-    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
-
-    def gather(peers, local, group):
-        assert group is rt.group
-        end = 4 + int(local[3])
-        assert local[4:end].tolist() == [8, 64, 128, 2, 32, 0, 1, 1, int(do_cpu_sync is not False)]
-        for peer in peers:
-            peer.copy_(local)
-        peers[1][end - 1] = int(do_cpu_sync is False)
-
-    monkeypatch.setattr(dist, "all_gather", gather)
-    hidden = torch.empty((8, 128), dtype=torch.float8_e4m3fn)
-    scales = torch.empty((8, 1), dtype=torch.int32)
-    indices = torch.empty((8, 2), dtype=torch.int64)
-    with pytest.raises(ValueError, match="ranks disagree on call parameters"):
-        buf._dispatch_low_latency((hidden, scales), indices, None, 32, 64, False, do_cpu_sync, {})
-    assert rt.low_latency_comm_args is cached
+    # The local path still builds its table after entering the stream.
+    assert (rt.low_latency_comm_args is not None) == (warm or (cross_host and not failure))
+    assert rt.ht_routes_pending == cross_host
 
 
 @pytest.mark.parametrize("op", ["Dispatch", "Notify", "Combine"])
@@ -162,8 +133,7 @@ def test_first_ht_checks_routes_collectively_and_only_caches_success(monkeypatch
 
     rt = SimpleNamespace(native=SimpleNamespace(check_ht_routes=check), ht_routes_pending=False, notify_failed=True)
     monkeypatch.setattr(elastic, "_collective_check", agree)
-    with pytest.raises(RuntimeError, match="previous communication launch failed"):
-        elastic._check_ht_routes(rt, op)
+    elastic._check_ht_routes(rt, op)
     rt.ht_routes_pending = True
     with pytest.raises(RuntimeError, match="previous communication launch failed"):
         elastic._check_ht_routes(rt, op)

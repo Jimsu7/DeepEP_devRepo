@@ -302,6 +302,7 @@ class Runtime:
             self.notify_inflight = None
             self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
             hosts = placement_hosts(group, "mesh_clos") if udma and group is not None else ()
+            self.cross_host = bool(hosts)
             placement = (hosts,) if hosts else ()
             self.native = (
                 native.create_combine_runtime(
@@ -318,15 +319,15 @@ class Runtime:
             )
             try:
                 peer_error = getattr(self.native, "peer_access_error", "")
-                self.ht_routes_pending = bool(hosts and self.native.ht_routes_pending)
-                if hosts:
+                self.ht_routes_pending = self.cross_host and self.native.ht_routes_pending
+                if self.cross_host:
                     # All ranks must agree before the first device barrier.
                     errors = gather_records(group, peer_error)
                     peer_error = next((f"EP rank {i}: {err}" for i, err in enumerate(errors) if err), "")
                 if peer_error:
                     raise RuntimeError(peer_error)
             except Exception as error:
-                if not hosts:
+                if not self.cross_host:
                     self.close()
                     raise
                 try:

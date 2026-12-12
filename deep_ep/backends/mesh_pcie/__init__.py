@@ -4,6 +4,11 @@ from ..direct import api
 from ..._machine import gather_records
 
 
+def validate_options(options):
+    if options.get("udma_schedule", "peer") != "peer":
+        raise ValueError("mesh_pcie does not support the UDMA token schedule")
+
+
 class _MappedMte:
     def _validate_native_mappings(self, group):
         errors = []
