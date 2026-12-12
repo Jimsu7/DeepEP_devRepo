@@ -16,8 +16,8 @@ enum aclshmemx_net_layer_t : uint32_t {
 extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t, int, uint32_t, aclshmemx_net_layer_t*);
 #ifdef TEST_SHMEM_RUNTIME_CONFIG
 #define shmem_config_state_t int
-constexpr int ACLSHMEM_CONFIG_ENABLED = 1;
-constexpr int ACLSHMEM_CONFIG_DISABLED = 2;
+constexpr int ACLSHMEM_CONFIG_DISABLED = 1;
+constexpr int ACLSHMEM_CONFIG_ENABLED = 2;
 #endif
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;

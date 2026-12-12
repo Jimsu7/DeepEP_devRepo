@@ -237,9 +237,10 @@ __aicore__ inline void InitializeTokenScatterPeerSignals(int32_t current_rank, u
 }
 
 __aicore__ inline bool IsSourceReadyForForwarding(int32_t incoming_peer, uint32_t current_rank_index, uint64_t magic,
-                                                  uint32_t used_qps, __gm__ uint8_t* sync_buffer)
+                                                  uint32_t active_qp_count, __gm__ uint8_t* sync_buffer)
 {
     AscendC::GlobalTensor<uint64_t> flag_tensor;
+    const uint32_t used_qps = incoming_peer / 8 == aclshmem_my_pe() / 8 ? 1U : active_qp_count;
     for (uint32_t i = 0; i < used_qps; ++i) {
         const uint32_t qp_idx = kActiveUdmaQpIndices[i];
         __gm__ uint64_t* flag = GetPeerCompletionFlag(incoming_peer, current_rank_index, qp_idx, sync_buffer);
@@ -293,7 +294,6 @@ struct DeepepSecondaryState {
     __gm__ uint64_t* book;
     __gm__ uint8_t* sync;
     uint32_t rank, world, core, lanes, row_bytes;
-    uint32_t cross_host_lanes = 0U;
     uint64_t magic;
     uint32_t clos_table_owner = 0U;
     uint64_t clos_relay_mailbox = 0U, address_seen[8]{};
@@ -359,7 +359,6 @@ __aicore__ inline void DispatchDeepepLocalPeer(DeepepPrimaryState& p, __ubuf__ u
     }
     const uint32_t lane = (s.rank % 8U + s.core + 1U) % s.lanes;
     const int32_t peer = s.rank / 8U * 8U + lane;
-    if (ascend_deepep::scale_clos::UsesClos(s.rank, peer, s.cross_host_lanes)) return;
     {
         auto records = slots.Get<uint32_t>();
         uint32_t begin[2], count[2];
@@ -401,10 +400,10 @@ __aicore__ inline void DispatchDeepepLocalCopy(DeepepPrimaryState& p, __ubuf__ u
                                                AscendC::TBuf<AscendC::QuePosition::VECCALC>& slots)
 {
     auto& s = *p.secondary;
-    const uint32_t worker = s.core - ascend_deepep::scale_clos::LocalFirst(s.world, s.cross_host_lanes);
+    const uint32_t worker = s.core - ascend_deepep::scale_clos::LocalFirst(s.world);
     int64_t begin = 0, end = 0;
-    DispatchSplitRange(int64_t(p.tokens) * p.topk, ascend_deepep::scale_clos::LocalWorkers(s.world, s.cross_host_lanes),
-                       worker, begin, end);
+    DispatchSplitRange(int64_t(p.tokens) * p.topk, ascend_deepep::scale_clos::LocalWorkers(s.world), worker, begin,
+                       end);
     auto routes = copy.Get<int64_t>();
     auto rows = copy.Get<int32_t>()[2U * kUdmaScratchRows];
     static_assert(4U * kUdmaScratchRows * sizeof(int32_t) <= kLocalCopyTileBytes);
@@ -435,7 +434,7 @@ __aicore__ inline void DispatchDeepepLocalCopy(DeepepPrimaryState& p, __ubuf__ u
     // Other writers need not wait for worker0; each has drained its own copy.
     // Self expansion starts only after every active writer has published done.
     if (worker == 0U) {
-        for (uint32_t i = 0; i < ascend_deepep::scale_clos::LocalWorkers(s.world, s.cross_host_lanes); ++i) {
+        for (uint32_t i = 0; i < ascend_deepep::scale_clos::LocalWorkers(s.world); ++i) {
             aclshmem_uint64_wait_until(DeepepLocalPrimaryDone(s, i), ACLSHMEM_CMP_EQ, s.magic);
         }
         PublishPeerCompletionSignal(s.rank, s.rank, GetGroupRankIndex(s.rank, s.world), 1U, s.sync, wqe);
@@ -456,8 +455,8 @@ using ascend_deepep::DispatchTiling;
 // Notify assigns exactly one final row to each valid expert occurrence. Each
 // secondary record has one owner: floor(count*w/workers)..floor(count*(w+1)/workers).
 // The record's primary row is read-only once the original source's SO arrives.
-// In a split group the Clos pair owns the primary send. The original
-// forward worker retains a private QP0 and its own completion slot.
+// Each FM core owns one private MESH QP0 for BOTH primary and secondary,
+// sequentially. Clos shared SQs and scale/weight inbox transfers are separate.
 #include "fm_simt.hpp"
 
 #include "fm_forward.hpp"
@@ -522,7 +521,6 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
         s.world = t.world;
         s.core = core;
         s.lanes = t.world < 8U ? t.world : 8U;
-        s.cross_host_lanes = t.cross_host_lanes;
         s.row_bytes = t.hidden * (t.fp8 ? 1U : 2U);
         s.magic = t.generation;
         s.clos_relay_mailbox = t.peer_table + t.plan_mailbox_offset;
@@ -535,12 +533,11 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
         p.address_stride = t.address_stride;
         p.clos_peer_table = t.peer_table;
         p.clos_peer_rows = t.peer_table + t.plan_rows_offset;
-        const uint32_t local_first = ascend_deepep::scale_clos::LocalFirst(t.world, t.cross_host_lanes);
-        const uint32_t owners = ascend_deepep::scale_clos::ActiveOwners(t.world, t.cross_host_lanes);
-        if (core == 7U && core < local_first) {
-            if (owners) RunClosRelayAssist<Profile>(s, copy);
+        const uint32_t local_first = ascend_deepep::scale_clos::LocalFirst(t.world);
+        if (core == 7U && t.world != 8U) {
+            if (t.world > 8U) RunClosRelayAssist<Profile>(s, copy);
         } else if (core >= 8U && core < local_first) {
-            if (owners & (1U << (core % 8U))) DispatchClosSplitQp<Profile>(p, wqe, copy, slots);
+            if (t.world > 8U) DispatchClosSplitQp<Profile>(p, wqe, copy, slots);
         } else if (core < 7U) {
             if (core + 1U < s.lanes) {
                 const uint32_t peer = t.rank / 8U * 8U + (t.rank % 8U + core + 1U) % s.lanes;

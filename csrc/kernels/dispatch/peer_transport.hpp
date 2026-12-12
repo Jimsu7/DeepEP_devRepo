@@ -13,9 +13,9 @@ __aicore__ inline void PauseClosAckPoll()
     } while (AscendC::GetSystemCycle() - begin < kClosPollCyclesPerUs);
 }
 
-__aicore__ inline uint32_t DeepepTransportQp(const DeepepSecondaryState& s, uint32_t peer, uint32_t logical)
+__aicore__ inline uint32_t DeepepTransportQp(const DeepepSecondaryState& s, uint32_t, uint32_t logical)
 {
-    return ascend_deepep::scale_clos::PhysicalQp(s.rank, peer, s.clos_table_owner, logical);
+    return ascend_deepep::udma_layout::CrossQp(s.clos_table_owner, logical);
 }
 __aicore__ inline void EnsureDeepepPeerAddress(DeepepSecondaryState& s, uint32_t peer)
 {
@@ -316,7 +316,7 @@ __aicore__ inline bool StepClosRelayAssist(DeepepSecondaryState& s, ClosRelayAss
     }
     const uint32_t queues0 = static_cast<uint32_t>(task[1]);
     const uint32_t queues = queues0 + static_cast<uint32_t>(task1[1]), peers = static_cast<uint32_t>(task[2]);
-    if (!queues || queues > kClosRelayAssistQueues || peers != (s.world + 7U) / 8U || peers > kClosRelayAssistPeers) {
+    if (!queues || queues > kClosRelayAssistQueues || peers != s.world / 8U || peers > kClosRelayAssistPeers) {
         aclshmemi_kernel_abort("relay assistant invalid mailbox\n");
         trap();
         return false;
@@ -357,7 +357,7 @@ __aicore__ inline bool StepClosRelayAssist(DeepepSecondaryState& s, ClosRelayAss
             trap();
             return false;
         }
-        if (!ascend_deepep::scale_clos::UsesClos(s.rank, peer, s.cross_host_lanes)) {
+        if (peer / 8U == s.rank / 8U) {
             state.released[owner] |= uint64_t(1) << j;
             continue;
         }
@@ -387,7 +387,7 @@ __aicore__ inline bool StepClosRelayAssist(DeepepSecondaryState& s, ClosRelayAss
         constexpr uint32_t words = 2U * kPeerSyncFlagBytes / sizeof(uint64_t);
         auto* flags = GetPeerCompletionFlag(s.rank, GetGroupRankIndex(peer, s.world), 0U, s.sync);
         auto* destination = reinterpret_cast<__gm__ uint64_t*>(aclshmem_ptr(flags, peer));
-        if (ascend_deepep::scale_clos::UseFanout(s.world, s.cross_host_lanes)) {
+        if (s.world == 64U) {
             auto targets = copy.GetWithOffset<uint64_t>(128U, 1024U);
             targets.SetValue(state.flag_count++, reinterpret_cast<uint64_t>(destination));
             targets.SetValue(state.flag_count++, reinterpret_cast<uint64_t>(destination + kPeerSyncFlagBytes / 8U));
@@ -452,18 +452,14 @@ template <bool Profile>
 __aicore__ inline void RunClosRelayAssist(DeepepSecondaryState& s, AscendC::TBuf<AscendC::QuePosition::VECCALC>& copy)
 {
     ClosRelayAssistState state;
-    // An inactive owner never publishes a mailbox. The EP64 fanout only
-    // fits the original 56 Clos peers, so split groups use the regular ACK path.
-    state.done = 0xffU ^ ascend_deepep::scale_clos::ActiveOwners(s.world, s.cross_host_lanes);
-    const bool fanout = ascend_deepep::scale_clos::UseFanout(s.world, s.cross_host_lanes);
-    if (!fanout) InitClosRelayAssistPayload(s, copy);
+    if (s.world != 64U) InitClosRelayAssistPayload(s, copy);
     uint64_t last_progress = AscendC::GetSystemCycle();
     while (state.done != 0xffU) {
         bool progress = false;
         for (uint32_t owner = 0U; owner < 8U; ++owner) {
-            progress |= StepClosRelayAssist<Profile>(s, state, owner, copy, fanout);
+            progress |= StepClosRelayAssist<Profile>(s, state, owner, copy, s.world == 64U);
         }
-        if (fanout && state.started == 0xffU) {
+        if (s.world == 64U && state.started == 0xffU) {
             bool all = true;
             for (uint32_t owner = 0U; owner < 8U; ++owner) {
                 auto* task0 = ClosRelayAssistOwner(s.clos_relay_mailbox, owner);
@@ -491,7 +487,7 @@ __aicore__ inline void RunClosRelayAssist(DeepepSecondaryState& s, AscendC::TBuf
                 return;
             }
         }
-        if (!fanout) DrainClosRelayAssist<Profile>(s, state);
+        if (s.world != 64U) DrainClosRelayAssist<Profile>(s, state);
         if (progress) {
             last_progress = AscendC::GetSystemCycle();
         } else {
@@ -682,7 +678,7 @@ __aicore__ inline AscendC::LocalTensor<uint32_t> ClosDirectory(AscendC::TBuf<Asc
 __aicore__ inline void CacheClosDirectories(const ascend_deepep::DispatchTiling& t,
                                             AscendC::TBuf<AscendC::QuePosition::VECCALC>& slots)
 {
-    if ((t.world <= 8U && !t.cross_host_lanes) || GetBlockIdx() < 8U || GetBlockIdx() >= 24U) {
+    if (t.world <= 8U || GetBlockIdx() < 8U || GetBlockIdx() >= 24U) {
         return;
     }
     auto header = slots.Get<uint32_t>();
@@ -705,7 +701,7 @@ __aicore__ inline void LoadClosSplitPhase(ClosSplitState& x, DeepepSecondaryStat
 {
     for (uint32_t j = 0U; j < x.peer_count; ++j) {
         auto& peer = x.lane.peers[j];
-        if (!ascend_deepep::scale_clos::UsesClos(s.rank, peer.peer, s.cross_host_lanes)) {
+        if (uint32_t(peer.peer) / 8U == s.rank / 8U) {
             continue;
         }
         auto rows = ClosDirectory(slots, x.phase);
@@ -728,7 +724,8 @@ __aicore__ inline void InitClosSplit(ClosSplitState& x, DeepepPrimaryState& p,
     NativeLoad(h, reinterpret_cast<__gm__ uint32_t*>(p.clos_peer_table), 16U);
     const uint32_t options = h.GetValue(ascend_deepep::kClosPeerTableOptionsWord);
     if (h.GetValue(4U) != 3U || options != ascend_deepep::DefaultClosPeerTableOptions(s.world) || s.core < 8U ||
-        s.core >= 24U || (s.world < 2U || s.world > 512U || (s.world & (s.world - 1U)))) {
+        s.core >= 24U ||
+        (s.world != 16U && s.world != 32U && s.world != 64U && s.world != 128U && s.world != 256U && s.world != 512U)) {
         aclshmemi_kernel_abort("invalid split-QP table\n");
         trap();
         return;
@@ -736,7 +733,7 @@ __aicore__ inline void InitClosSplit(ClosSplitState& x, DeepepPrimaryState& p,
     x.tables[0] = p.clos_peer_table;
     x.tables[1] = p.clos_peer_table + uint64_t(h.GetValue(5U)) * 4U;
     x.qp = s.core >= 16U ? 1U : 0U;
-    x.peer_count = (s.world + 7U) / 8U;
+    x.peer_count = s.world / 8U;
     x.visit_width = s.world >= 128U ? 8U : 4U;
     if (x.visit_width > x.peer_count) x.visit_width = x.peer_count;
     auto& lane = x.lane;
@@ -745,7 +742,7 @@ __aicore__ inline void InitClosSplit(ClosSplitState& x, DeepepPrimaryState& p,
     for (uint32_t j = 0U; j < x.peer_count; ++j) {
         auto& peer = lane.peers[j];
         peer.peer = ascend_deepep::scale_clos::Peer(s.rank, s.world, lane.owner, j);
-        if (!ascend_deepep::scale_clos::UsesClos(s.rank, peer.peer, s.cross_host_lanes)) {
+        if (uint32_t(peer.peer) / 8U == s.rank / 8U) {
             continue;
         }
         // Data addresses are resolved by the first non-empty visit.
@@ -807,7 +804,7 @@ __aicore__ inline bool StepClosSplit(ClosSplitState& x, DeepepPrimaryState& p, _
     for (uint32_t j = x.window * x.visit_width; j < (x.window + 1U) * x.visit_width; ++j) {
         auto& lane = x.lane;
         auto& peer = lane.peers[j];
-        if (!ascend_deepep::scale_clos::UsesClos(s.rank, peer.peer, s.cross_host_lanes)) {
+        if (uint32_t(peer.peer) / 8U == s.rank / 8U) {
             continue;
         }
         s.clos_table_owner = lane.owner;
@@ -936,7 +933,7 @@ __aicore__ inline void DispatchClosSplitQp(DeepepPrimaryState& p, __ubuf__ uint8
     uint32_t count = 0U;
     for (uint32_t j = 0U; j < state.peer_count; ++j) {
         const uint32_t peer = state.lane.peers[j].peer;
-        if (!ascend_deepep::scale_clos::UsesClos(s.rank, peer, s.cross_host_lanes)) continue;
+        if (peer / 8U == s.rank / 8U) continue;
         // Empty destinations also publish, so receivers need no extra plan.
         // Acquire their epoch before publishing into persistent control slots.
         EnsureDeepepPeerAddress(s, peer);

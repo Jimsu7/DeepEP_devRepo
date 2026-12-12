@@ -8,7 +8,7 @@ __simt_vf__ __launch_bounds__(128) inline void NotifyDispatchRowsVf(
     __gm__ int32_t* routes, __gm__ int32_t* hist, __gm__ int32_t* segments, __gm__ int32_t* gateways,
     __gm__ int32_t* bases, __gm__ int32_t* directory, __gm__ int32_t* rows, __gm__ int32_t* scratch, uint32_t rank,
     uint32_t world, uint32_t tokens, uint32_t topk, uint32_t experts, uint32_t group, uint32_t core,
-    __ubuf__ int32_t* cached_routes = nullptr, __ubuf__ int32_t* cached_plan = nullptr, uint32_t cross_host_lanes = 0U)
+    __ubuf__ int32_t* cached_routes = nullptr, __ubuf__ int32_t* cached_plan = nullptr)
 {
     const uint32_t tiles = (tokens + 15U) / 16U, stride = (experts + world + 15U) / 16U * 16U, local = experts / world;
     const uint32_t forward_tiles = (tokens + 31U) / 32U;
@@ -36,7 +36,7 @@ __simt_vf__ __launch_bounds__(128) inline void NotifyDispatchRowsVf(
         const uint32_t end = tokens < next * 16U ? tokens : next * 16U;
         // Original-input FM ranges are QP0-only, separate from Clos splitting.
         // Self copies never consume this directory; no FM forwarding index.
-        const bool fm = peer / 8U == rank / 8U && !(cross_host_lanes & (1U << (peer % 8U)));
+        const bool fm = peer / 8U == rank / 8U;
         if (peer != rank && ordinal != end_ordinal) {
             for (uint32_t token = tile * 16U; token < end; ++token) {
                 for (uint32_t slot = 0U; slot < topk; ++slot) {

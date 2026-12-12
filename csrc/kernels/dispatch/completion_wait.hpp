@@ -13,8 +13,8 @@ __aicore__ inline void WaitDispatchIncoming(GM_ADDR workspace, const DispatchTil
     if (GetBlockIdx() != 7U) return;
     const uint32_t local_begin = t.rank / 8U * 8U;
     const uint32_t local_end = local_begin + 8U < t.world ? local_begin + 8U : t.world;
-    // The original ranges cover Clos sends from other logical groups and
-    // forwarding from group members. Split-group primary sends are checked below.
+    // Clos QP0/1 cover sources outside this server; FM covers the other local
+    // ranks. There are no self or unused-lane notifications to wait for.
     const uint32_t starts[6] = {
         0U, local_end, t.world, t.world + local_end, 2U * t.world + local_begin, 2U * t.world + t.rank + 1U};
     const uint32_t lengths[6] = {local_begin,         t.world - local_end,  local_begin,
@@ -50,17 +50,6 @@ __aicore__ inline void WaitDispatchIncoming(GM_ADDR workspace, const DispatchTil
             return;
         }
         PauseDispatchCompletionPoll();
-    }
-    // The original group still publishes its forwarding completion in lane 2.
-    // Split peers also have two independent primary completion words.
-    if (t.cross_host_lanes) {
-        for (uint32_t peer = local_begin; peer < local_end; ++peer) {
-            if (!(t.cross_host_lanes & (1U << (peer % 8U)))) continue;
-            for (uint32_t qp = 0U; qp < 2U; ++qp) {
-                WaitDispatchGeneration(DispatchCompletionFlag(workspace + t.done, t.world, peer, qp), t.generation,
-                                       t.rank, peer, qp);
-            }
-        }
     }
     DataSyncBarrier<MemDsbT::DDR>();
 }

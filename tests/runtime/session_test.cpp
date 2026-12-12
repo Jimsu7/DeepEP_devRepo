@@ -197,11 +197,11 @@ extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t engine, int peer
                                           aclshmemx_net_layer_t* layer)
 {
     assert(engine == ACLSHMEM_DATA_OP_UDMA && initialized == 2 && !shared_jetty);
-    assert(masks.empty() || (masks.at(peer) & (1ULL << qp)));
+    assert(qp == 0 && (masks.empty() || masks.at(peer) == 1U));
     route_queries.emplace_back(peer, qp);
-    if (fault == "query" && qp == 16) return -3;
-    if (fault == "unset" && qp == 17) return 0;
-    *layer = fault == "mesh" && qp == 0 ? ACLSHMEM_NET_LAYER_0 : ACLSHMEM_NET_LAYER_1;
+    if (fault == "query") return -3;
+    if (fault == "unset") return 0;
+    *layer = fault == "mesh" ? ACLSHMEM_NET_LAYER_0 : ACLSHMEM_NET_LAYER_1;
     return 0;
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
@@ -296,12 +296,20 @@ void test_split_mesh(bool missing_symbol)
         local.close();
         return;
     }
+    // Dense and sparse admission must verify the same physical route, also on a second instance.
+    auto dense = open(0, {0, 1});
+    auto second = open(0, {0, 1});
+    assert(!dense.sparse_qp_enabled() && dense.peer_access_error().empty());
+    assert(second.instance_id() != dense.instance_id() && current_id == second.instance_id());
+    assert(second.peer_access_error().empty() && route_queries.size() == 1 && route_queries[0].first == 1);
+    second.close();
+    dense.close();
     unsetenv("DEEPEP_SHMEM_DENSE_QPS");
     fails([&] { open(0, {0}); });
     fails([&] {
         deepep::Session s(0, 2, expected_bytes, addr, 30, false, false, false, false, false, {}, false, {0, 1});
     });
-    assert(!deepep_has_instances() && allocations == 0);
+    assert(!deepep_has_instances() && allocations == frees);
     // A split anywhere in the EP group requires private queues on all ranks.
     for (const std::vector<uint32_t>& hosts :
          std::vector<std::vector<uint32_t>>{{0, 1},
@@ -318,16 +326,13 @@ void test_split_mesh(bool missing_symbol)
                 uint32_t lanes = 0;
                 std::vector<std::pair<int, uint32_t>> expected;
                 for (int peer = 0; peer < expected_world; ++peer) {
-                    auto mask = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, expected_world)
-                                             : deepep::udma_admission::PeerMask(rank, peer, expected_world);
+                    const auto mask = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, expected_world)
+                                                   : deepep::udma_admission::PeerMask(rank, peer, expected_world);
                     if (rank / 8 == peer / 8 && hosts[rank] != hosts[peer]) {
+                        // A split group uses the original group-local QP0, including for forwarding.
+                        assert(mask == 1U);
                         lanes |= 1U << (peer % 8);
                         expected.emplace_back(peer, 0);
-                        if (!combine_only) {
-                            mask |= 3ULL << 16;
-                            expected.emplace_back(peer, 16);
-                            expected.emplace_back(peer, 17);
-                        }
                     }
                     assert(masks[peer] == mask);
                 }
@@ -339,7 +344,7 @@ void test_split_mesh(bool missing_symbol)
     auto local = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1});
     assert(local.shared_jetty() && shared_jetty && route_queries.empty() && !local.cross_host_lanes());
     local.close();
-    // The two layouts look identical to rank zero but need different QP masks elsewhere.
+    // Rank zero sees the same local peers, but the other logical group's placement changed.
     auto first = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2});
     fails([&] { open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2}); });
     first.close();
@@ -352,7 +357,7 @@ void test_split_mesh(bool missing_symbol)
     for (const auto* error : {"query", "unset", "mesh"}) {
         fault = error;
         auto s = open(0, {0, 1});
-        assert(s.peer_access_error().find("peer 1") != std::string::npos);
+        assert(s.peer_access_error().find("peer 1 on QP0") != std::string::npos);
         s.close();
     }
     assert(!deepep_has_instances());

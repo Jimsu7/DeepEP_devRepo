@@ -30,7 +30,7 @@ PYBIND11_MODULE(_C, module)
         const auto* bytes = reinterpret_cast<const uint8_t*>(&uid);
         return std::vector<uint8_t>(bytes, bytes + sizeof(uid));
     });
-    module.attr("dispatch_jit_abi") = 4;
+    module.attr("dispatch_jit_abi") = 2;
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
     module.attr("shmem_dynamic_meta") = true;
     module.def("preload_mesh_dispatch_jit", &deepep::dispatch_jit::preload, py::call_guard<py::gil_scoped_release>());

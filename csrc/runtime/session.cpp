@@ -60,8 +60,8 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     return {};
 }
 
-// Report local route failures to the EP group before any rank launches a kernel.
-std::string check_split_routes(uint32_t instance, uint32_t rank, uint32_t world, uint32_t lanes, bool combine_only)
+// The group-local sender and forwarder both use the peer's QP0.
+std::string check_split_routes(uint32_t instance, uint32_t rank, uint32_t world, uint32_t lanes)
 {
     using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
     const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
@@ -70,19 +70,14 @@ std::string check_split_routes(uint32_t instance, uint32_t rank, uint32_t world,
     // Notify and completion flags still use mapped peer memory, even with a Clos payload.
     auto error = check_peer_access(rank, world, ACLSHMEM_TRANSPORT_MTE);
     if (!error.empty()) return error;
-    constexpr uint32_t first = ascend_deepep::udma_layout::kSplitPeerQp;
     for (uint32_t lane = 0; lane < 8U; ++lane) {
         if (!(lanes & (1U << lane))) continue;
         const uint32_t peer = rank / 8U * 8U + lane;
-        for (uint32_t qp : {0U, first, first + 1U}) {
-            if (combine_only && qp != 0U) break;
-            aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
-            const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, qp, &layer);
-            if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
-                return "Expected a Clos route from rank " + std::to_string(rank) + " to peer " + std::to_string(peer) +
-                       " on QP " + std::to_string(qp) + " (status=" + std::to_string(status) +
-                       ", layer=" + std::to_string(layer) + ")";
-            }
+        aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
+        const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, 0U, &layer);
+        if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
+            return "Expected a Clos route from rank " + std::to_string(rank) + " to peer " + std::to_string(peer) +
+                   " on QP0 (status=" + std::to_string(status) + ", layer=" + std::to_string(layer) + ")";
         }
     }
     return {};
@@ -147,7 +142,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : (megamoe_train ? 1024 : 512)) ||
         (!megamoe && !megamoe_train && (size & (size - 1))) || rank < 0 || rank >= size || bytes < alignment ||
-        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 || timeout > 3600 || (megamoe && mpi) ||
+        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 ||
+        timeout > 3600 || (megamoe && mpi) ||
         (!mpi && uid_bytes.empty() &&
          (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
           endpoint.find('\0') != std::string::npos))) {
@@ -232,8 +228,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                 check(set_masks(nullptr, 0U), "aclshmemx_set_udma_peer_qp_masks(clear, MegaMoE)");
             }
         } else if (udma && first) {
-            // Dispatch and Combine reuse the bank on the ordered stream. A split
-            // Mesh needs independent queues for peers that share a Clos endpoint.
+            // Each group peer has a different QP0 writer. Split groups need separate send queues.
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
                   "aclshmemx_set_qp_num");
 #ifndef shmem_config_state_t
@@ -244,7 +239,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                 masks.resize(size);
                 for (int peer = 0; peer < size; ++peer)
                     masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
-                                               : udma_admission::PeerMask(rank, peer, size, cross_host_lanes_);
+                                               : udma_admission::PeerMask(rank, peer, size);
             }
             if (set_masks) {
                 check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
@@ -289,7 +284,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
         if (!host_ids.empty() && !shared_jetty_ && peer_access_error_.empty())
-            peer_access_error_ = check_split_routes(instance_id_, rank, size, cross_host_lanes_, combine_only);
+            peer_access_error_ = check_split_routes(instance_id_, rank, size, cross_host_lanes_);
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
         rank_ = rank;

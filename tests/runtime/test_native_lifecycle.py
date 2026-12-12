@@ -103,10 +103,13 @@ def test_native_lifecycle_faults(lifecycle_binary, case):
     assert result.returncode == 0, result.stderr
 
 
-def test_split_mesh_without_route_symbol(tmp_path_factory):
-    # No -rdynamic: the SDK doubles are linked but invisible to dlsym.
-    binary = _build_lifecycle(tmp_path_factory, "-DTEST_SHMEM_RUNTIME_CONFIG")
-    result = subprocess.run([binary, "split-no-query"], capture_output=True, text=True, timeout=10)
+@pytest.mark.parametrize("export_symbols", [False, True])
+def test_split_mesh_runtime_config(tmp_path_factory, export_symbols):
+    # Without -rdynamic the SDK doubles are linked but invisible to dlsym.
+    options = ("-rdynamic", "-DTEST_SPLIT_PEER_MASKS") if export_symbols else ()
+    binary = _build_lifecycle(tmp_path_factory, "-DTEST_SHMEM_RUNTIME_CONFIG", *options)
+    case = "split-mesh" if export_symbols else "split-no-query"
+    result = subprocess.run([binary, case], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
 

@@ -2343,7 +2343,7 @@ constexpr uint32_t kWirePrimaryTopkShift = 9, kWireSecondaryTopkShift = 13;
 
 template <uint32_t Cores>
 void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint32_t w, uint32_t t, uint32_t k,
-                uint32_t group, std::vector<int32_t>& directory, std::vector<int32_t>& rows, uint32_t cross_host_lanes = 0)
+                uint32_t group, std::vector<int32_t>& directory, std::vector<int32_t>& rows)
 {
     const uint32_t tiles = (t + 15) / 16, hs = (w * 2 + 15) / 16 * 16;
     std::vector<int32_t> routes(t * k * 6), hist(tiles * hs), segments((tiles + 15) / 16 * hs), gateways(w), bases(w),
@@ -2382,7 +2382,7 @@ void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint3
         for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
             NotifyDispatchRowsVf<false, Cores>(routes.data(), hist.data(), segments.data(), gateways.data(),
                                                bases.data(), directory.data(), rows.data(), scratch.data(), rank, w, t,
-                                               k, w, group, core, nullptr, nullptr, cross_host_lanes);
+                                               k, w, group, core);
     // Cached production path uses exactly the 32-token, core-strided UB
     // layout already loaded by Notify ForwardCount, including partial tails.
     std::vector<std::vector<int32_t>> cached(Cores);
@@ -2400,8 +2400,7 @@ void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint3
         for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
             NotifyDispatchRowsVf<false, Cores, true>(routes.data(), hist.data(), segments.data(), gateways.data(),
                                                      bases.data(), directory.data(), rows.data(), scratch.data(), rank,
-                                                     w, t, k, w, group, core, cached[core].data(), nullptr,
-                                                     cross_host_lanes);
+                                                     w, t, k, w, group, core, cached[core].data());
     assert(scratch == uncached_counts);
     std::vector<std::vector<int32_t>> saved(Cores);
     for (uint32_t core = 0; core < Cores; ++core) {
@@ -2427,8 +2426,7 @@ void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint3
         for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
             NotifyDispatchRowsVf<false, Cores, true, true>(
                 routes.data(), hist.data(), segments.data(), gateways.data(), bases.data(), directory.data(),
-                rows.data(), scratch.data(), rank, w, t, k, w, group, core, cached[core].data(), saved[core].data(),
-                cross_host_lanes);
+                rows.data(), scratch.data(), rank, w, t, k, w, group, core, cached[core].data(), saved[core].data());
     assert(scratch == uncached_counts);
     for (uint32_t peer = 0; peer < w; ++peer) {
         int32_t block[512]{}, carry[4]{};
@@ -2458,15 +2456,14 @@ void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint3
         for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
             NotifyDispatchRowsVf<true, Cores>(routes.data(), hist.data(), segments.data(), gateways.data(),
                                               bases.data(), directory.data(), rows.data(), scratch.data(), rank, w, t,
-                                              k, w, group, core, nullptr, nullptr, cross_host_lanes);
+                                              k, w, group, core);
     const auto uncached_rows = rows;
     std::fill(rows.begin(), rows.end(), -1);
     for (uint32_t core = 0; core < Cores; ++core)
         for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
             NotifyDispatchRowsVf<true, Cores, true>(routes.data(), hist.data(), segments.data(), gateways.data(),
                                                     bases.data(), directory.data(), rows.data(), scratch.data(), rank,
-                                                    w, t, k, w, group, core, cached[core].data(), nullptr,
-                                                    cross_host_lanes);
+                                                    w, t, k, w, group, core, cached[core].data());
     assert(rows == uncached_rows);
     std::fill(rows.begin(), rows.end(), -1);
     for (uint32_t core = 0; core < Cores; ++core)
@@ -2486,7 +2483,7 @@ void build_plan(std::vector<int64_t>& dst, uint32_t stride, uint32_t rank, uint3
             if (peer == rank) continue;
             const auto ordinal = seen[peer]++, total = uint32_t(gateways[peer]), full = total / 64 * 64;
             const uint32_t qp =
-                (peer / 8 != rank / 8 || (cross_host_lanes & (1U << (peer % 8)))) &&
+                peer / 8 != rank / 8 &&
                 (ordinal < full ? ordinal % 64 >= 48 : ordinal - full >= total - full - (total - full) / 4);
             bool relay = false;
             for (uint32_t j = 0; j < k; ++j) {
@@ -2671,19 +2668,6 @@ int main()
         large_destination_check(cores);
     }
     return_check();
-    // Two equally busy peers. Only the cross-host target splits 68 rows across two QPs.
-    {
-        std::vector<int64_t> dst;
-        for (int token = 0; token < 68; ++token) {
-            dst.push_back(100 + token);
-            dst.push_back(400 + token);
-        }
-        std::vector<int32_t> directory(8 * 8), rows(dst.size() * 2, -1);
-        build_plan<32>(dst, 100, 0, 8, 68, 2, 1, directory, rows, 0xf0);
-        const auto counts = [&](uint32_t peer) { return directory.data() + (8 + peer) * 4; };
-        assert(counts(1)[1] == 68 && counts(1)[3] == 0);
-        assert(counts(4)[1] == 51 && counts(4)[3] == 17);
-    }
     for (auto cores : {32U, 64U})
         for (auto w : {8U, 16U, 32U, 128U, 256U})
             for (auto group : {1U, 8U})

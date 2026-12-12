@@ -165,8 +165,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
             // Rotate raw-row partitions across sources; every public record has
             // exactly one local reader. Filtering never changes Combine's table.
             const uint32_t base = source * capacity;
-            ascend_deepep::scale_clos::SplitLocalForwardRange(s.world, s.core, base, base + last, first, last,
-                                                              s.cross_host_lanes);
+            ascend_deepep::scale_clos::SplitLocalForwardRange(s.world, s.core, base, base + last, first, last);
             first -= base;
             last -= base;
         } else {
@@ -204,9 +203,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
             const uint32_t bit = 1U << (source % 32U), word = source / 32U;
             if (seen[word] & bit) continue;
             pending = true;
-            const bool clos = ascend_deepep::scale_clos::UsesClos(s.rank, source, s.cross_host_lanes);
-            bool ready =
-                IsSourceReadyForForwarding(source, GetGroupRankIndex(s.rank, s.world), s.magic, clos ? 2U : 1U, s.sync);
+            bool ready = IsSourceReadyForForwarding(source, GetGroupRankIndex(s.rank, s.world), s.magic, 2U, s.sync);
             if ((parked[word] & bit) && !ready) continue;
             uint32_t at = cursors.GetValue(source), end = ends.GetValue(source);
             ForwardMetadataCache cache{metadata.GetWithOffset<int32_t>(2U * 128U * 6U, 4416U),

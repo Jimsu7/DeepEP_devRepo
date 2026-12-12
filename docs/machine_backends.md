@@ -118,7 +118,7 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 - **Global Clos** 沿用 Direct UDMA。
 - **Mesh+Clos（Pod）** V2 [`ElasticBuffer`](elastic.md) 的 HT Dispatch 按 `rank // 8` 分组。
-  组内同机的目标沿用 Mesh 发送，组内跨机的目标使用 Clos 双队列，组间发送保持原样。
+  组内主发送和转发沿用每个对端的 QP0，组间发送保持原样。
   V1 `Buffer` 仅支持单域，跨机时在构造前报错。
 - **Mesh+PCIe** 只支持同机，跨机时在构造前报错。
 
@@ -128,9 +128,10 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 没有 EP 组时保留原有启动方式，由调用方保证各 rank 选择一致。
 
 当一个逻辑 Mesh 跨越多台主机时，`rank_hosts` 按 EP rank 顺序记录主机编号。
-例如上面的分布对应 `(0, 1, 0, 0)`。rank 0 向 rank 1 走 Clos，向 rank 2 仍走 Mesh。
-该会话使用独立发送队列。建组时各 rank 核对 SHMEM 的 Clos 队列和对端内存映射，
-后者供 Notify 和完成通知使用。
+例如上面的分布对应 `(0, 1, 0, 0)`。rank 0 向 rank 1 发送时使用该对端的 Clos QP0，
+向 rank 2 发送时沿用同机路径。会话为不同对端使用独立发送队列。
+建组时，各 rank 确认组内跨机对端的 QP0 已由 SHMEM 选到 Clos，并核对 Notify
+和完成通知所需的内存映射。检查未通过时，全组在提交算子前报错。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
