@@ -121,6 +121,7 @@ combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送�
 两种身份配置方式下，token payload 均由 SHMEM 和对应 kernel 传输。Gloo/HCCL 在此承担协调和计数，不替代 dispatch/combine 的数据通信后端。LL 系统测试默认使用 HCCL 进程组，测试控制组与 Buffer 是否接收该组的区别见[测试说明](../tests/README.md#ll-正确性与性能)。
 
 每个 Runtime 首次使用 HT 时，JIT 准备结果随表中的第一次检查交换。即使本机命中缓存，也要等其他 rank 通过检查后再保存程序句柄。
+若同一逻辑 Mesh 跨主机且会话支持 LL，首次 HT Dispatch 在表中检查之前还会用一次 `all_gather` 汇总 [QP0 路由检查](machine_backends.md)结果。
 固定地址 SHMEM 首次准备 LL 入口时也会用 `all_gather` 汇总 JIT 准备结果，与 `do_cpu_sync` 无关。
 
 `ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。调试模式逐次核对 HT dispatch 参数，检查 HT combine、单独调用的 Notify，并在新建路由时同步通信流。
